@@ -7,6 +7,7 @@ export class QueueError extends Error {
     QUEUE_NOT_EMPTY: 409,
     QUEUE_FULL: 409,
     LIMIT_EXCEEDED: 409,
+    BATCH_TOO_LARGE: 413,
     LEASE_LOST: 409,
     INVALID_STATE: 409,
     PUSH_DISABLED: 400,

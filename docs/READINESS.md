@@ -17,10 +17,10 @@ addresses refused regardless. Nothing else.
 SQLite at `DB_PATH` (`./data/queue.db`; Docker `/data/queue.db`), WAL. Tables: `queues`, `messages`
 (indexes for due order, lease expiry and the per-queue unique `dedupe_key`), `counters` (lifetime
 events per queue). Acked messages are deleted; dead letters expire after `DEAD_RETENTION_DAYS`.
-Migrations by `user_version`, snapshot before upgrading, no down migrations.
+2 migrations by `user_version` (v1 base schema, v2 push delivery columns on `queues`), snapshot before upgrading, no down migrations.
 
 ## Health / readiness
-`/health` no I/O. `/ready` database ping cached 10 s.
+`/health` no I/O. `/ready` database ping cached 10 s; a failure answers `503 { status: 'unavailable', error: 'a dependency is not ready' }` and logs the cause (never returned: the route needs no credentials).
 
 ## Graceful shutdown
 `SIGTERM`: reaper stops, open long-polls end at once (answer with no messages), HTTP drains,

@@ -1,3 +1,4 @@
+import { ApiKeyAuth as CoreApiKeyAuth } from '@atc-web/atc-service-core/auth';
 import { ConfigError, EnvReader, parseApiKeys, parseAudit } from '@atc-web/atc-service-core/config';
 import { EventPublisher } from './events/event-publisher.js';
 
@@ -39,7 +40,7 @@ export class Config {
     const maxMessageBytes = r.integer('MAX_MESSAGE_BYTES', 262_144, { min: 256, max: 16_777_216 });
     const maxBatch = r.integer('MAX_BATCH', 100, { min: 1, max: 1_000 });
     return new Config({
-      port: r.integer('PORT', 3016, { min: 0, max: 65535 }),
+      port: r.port('PORT', 3016),
       host: r.optional('HOST') || '0.0.0.0',
       logLevel: r.optional('LOG_LEVEL') || 'info',
       trustProxy: r.boolean('TRUST_PROXY', false),
@@ -93,7 +94,7 @@ export class Config {
    * @param {string} raw @returns {ApiKey[]}
    */
   static #parseApiKeys(raw) {
-    return parseApiKeys(raw, 'QUEUE_API_KEYS', { roles: ['read', 'write', 'readwrite', 'admin'], scopePattern: Config.QUEUE_PATTERN, scopeNoun: 'queue', minSecretLength: Config.MIN_SECRET_LENGTH, roleErrorMessage: () => 'must be read, write, readwrite or admin' })
+    return parseApiKeys(raw, 'QUEUE_API_KEYS', { roles: [...CoreApiKeyAuth.ROLES], scopePattern: Config.QUEUE_PATTERN, scopeNoun: 'queue', minSecretLength: Config.MIN_SECRET_LENGTH })
       .map(({ id, secret, role, scopes }) => ({ id, secret, role: /** @type {KeyRole} */ (role), queues: scopes }));
   }
 }

@@ -116,7 +116,8 @@ export class QueueService {
    * @returns {{ message: MessageRow, deduplicated: boolean }[]}
    */
   enqueue(queue, items, actor) {
-    if (items.length > this.limits.maxBatch) throw new QueueError('LIMIT_EXCEEDED', `at most ${this.limits.maxBatch} messages per request`);
+    // The platform's one code for an oversize batch: 413 BATCH_TOO_LARGE (the schema only caps the absolute maximum).
+    if (items.length > this.limits.maxBatch) throw new QueueError('BATCH_TOO_LARGE', `at most ${this.limits.maxBatch} messages per request`);
     const encoded = items.map((m) => {
       const body = JSON.stringify(m.body ?? null);
       if (Buffer.byteLength(body) > this.limits.maxMessageBytes) throw new QueueError('MESSAGE_TOO_LARGE', `message body exceeds MAX_MESSAGE_BYTES (${this.limits.maxMessageBytes})`);

@@ -33,13 +33,15 @@ export class Schemas {
   static pull = { type: 'object', additionalProperties: false, properties: { max: { type: 'integer', minimum: 1, maximum: 1_000 }, visibilitySec: { type: 'integer', minimum: 1, maximum: 43_200 }, waitSec: Schemas.sec(25) } };
 
   /**
-   * `batch` and `pull` bounded by the configured `MAX_BATCH`, so that a request over the limit is a
-   * `400 VALIDATION_FAILED` like any other shape error instead of a `409` from the domain.
+   * `pull` bounded by the configured `MAX_BATCH`, so that `max` over the limit is a `400 VALIDATION_FAILED`
+   * like any other shape error; a batch over `MAX_BATCH` is `413 BATCH_TOO_LARGE` from the domain (the
+   * platform's one code for an oversize batch), the schema keeps only the absolute cap.
    * @param {number} maxBatch
    */
   static bounded(maxBatch) {
     return {
-      batch: { ...Schemas.batch, properties: { messages: { ...Schemas.batch.properties.messages, maxItems: maxBatch } } },
+      // `batch` keeps the absolute cap only: over the configured MAX_BATCH the service answers 413 BATCH_TOO_LARGE.
+      batch: Schemas.batch,
       pull: { ...Schemas.pull, properties: { ...Schemas.pull.properties, max: { type: 'integer', minimum: 1, maximum: maxBatch } } },
     };
   }

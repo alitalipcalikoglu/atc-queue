@@ -97,9 +97,10 @@ export class QueueApi {
       errorResponseBuilder: (_request, context) => Object.assign(new Error(`rate limit exceeded, retry in ${context.after}`), { statusCode: 429, code: 'RATE_LIMITED' }),
     });
     const s = this.service;
-    const read = { preHandler: ApiKeyAuth.require('read') };
-    const write = { preHandler: ApiKeyAuth.require('write') };
-    const admin = { preHandler: ApiKeyAuth.require('admin') };
+    // preValidation: a key without the role gets 403 before the body is validated.
+    const read = { preValidation: ApiKeyAuth.require('read') };
+    const write = { preValidation: ApiKeyAuth.require('write') };
+    const admin = { preValidation: ApiKeyAuth.require('admin') };
     const q = (/** @type {FastifyRequest} */ r) => { const name = /** @type {{ name: string }} */ (r.params).name; ApiKeyAuth.assertQueue(r.apiKey, name); return name; };
     const mid = (/** @type {FastifyRequest} */ r) => /** @type {{ id: string }} */ (r.params).id;
     const visible = (/** @type {FastifyRequest} */ r, /** @type {string} */ name) => !r.apiKey.queues || r.apiKey.queues.includes(name);
@@ -205,7 +206,7 @@ export class QueueApi {
   /** @param {FastifyInstance} ops */
   #registerMetrics(ops) {
     ops.addHook('onRequest', this.auth.hook);
-    ops.get('/metrics', { logLevel: 'warn', preHandler: ApiKeyAuth.require('read') }, async (request, reply) => {
+    ops.get('/metrics', { logLevel: 'warn', preValidation: ApiKeyAuth.require('read') }, async (request, reply) => {
       // A queue-scoped key sees only its queues here too, as in /v1/stats.
       const scope = request.apiKey.queues;
       const st = { items: this.service.stats().items.filter((i) => !scope || scope.includes(i.queue.name)) };

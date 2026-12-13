@@ -244,7 +244,7 @@ paths:
       operationId: atc-queue.messages.enqueueBatch
       parameters:
         - $ref: '#/components/parameters/IdempotencyKeyHeader'
-      summary: Enqueue up to MAX_BATCH messages in one transaction (write); more items than MAX_BATCH (default 100) is 400 VALIDATION_FAILED
+      summary: Enqueue up to MAX_BATCH messages in one transaction (write); more items than MAX_BATCH (default 100) is 413 BATCH_TOO_LARGE
       tags: [messages]
       requestBody:
         required: true
@@ -423,7 +423,24 @@ components:
     QueueSet: { description: Created (201) or updated (200)., content: { application/json: { schema: { type: object, required: [created, queue], properties: { created: { type: boolean }, queue: { $ref: "#/components/schemas/Queue" } } } } } }
     Enqueued: { description: The message., content: { application/json: { schema: { type: object, required: [message, deduplicated], properties: { message: { $ref: "#/components/schemas/Message" }, deduplicated: { type: boolean } } } } } }
   schemas:
-    ErrorEnvelope: { type: object, required: [error], properties: { error: { type: object, required: [code, message], properties: { code: { type: string }, message: { type: string }, details: {} } } } }
+    ErrorEnvelope:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: object
+          required: [code, message]
+          properties:
+            code:
+              type: string
+              description: >-
+                Stable machine-readable error code: `VALIDATION_FAILED`, `INVALID_ARGUMENT`, `PUSH_DISABLED`,
+                `INVALID_PUSH_URL` (400); `UNAUTHORIZED` (401); `FORBIDDEN` (403); `QUEUE_NOT_FOUND`,
+                `MESSAGE_NOT_FOUND`, `NOT_FOUND` (unknown route, 404); `LEASE_LOST`, `QUEUE_FULL`, `QUEUE_NOT_EMPTY`,
+                `INVALID_STATE`, `LIMIT_EXCEEDED` (the queue count), `IDEMPOTENCY_MISMATCH`, `IDEMPOTENCY_IN_PROGRESS`
+                (409); `MESSAGE_TOO_LARGE`, `BATCH_TOO_LARGE` (413); `RATE_LIMITED` (429).
+            message: { type: string }
+            details: {}
     MessageId: { type: string, pattern: "^msg_[0-9a-z]{6,12}[0-9a-f]{16}$" }
     LeaseToken: { type: string, pattern: "^[0-9a-f-]{36}$" }
     QueueSettings:

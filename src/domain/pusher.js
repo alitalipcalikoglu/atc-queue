@@ -9,7 +9,8 @@ import { QueueError } from './errors.js';
  * and POSTed one by one, at most `push_concurrency` per queue at once. A 2xx answer acks the
  * message; anything else (or a timeout) nacks it, so the queue's backoff, `maxAttempts` and dead
  * letters apply exactly as for pulled messages. The body is signed with the queue's secret
- * (`x-queue-signature: t=<unix>,v1=<hex HMAC-SHA256 of "<t>.<body>">`, the webhook-out format);
+ * (`x-queue-signature: t=<unix>,v2=<hex HMAC-SHA256 of "<t>.POST\n<path?query>\n<body>">`, the webhook-out
+ * format, bound to the receiver's path so a captured signature cannot be replayed against another route);
  * the target is SSRF-checked and its address pinned on every delivery.
  */
 export class Pusher {
@@ -113,7 +114,7 @@ export class Pusher {
         'x-queue-name': q.name,
         'x-queue-message-id': m.id,
         'x-queue-attempt': String(m.attempts),
-        [Pusher.SIGNATURE_HEADER]: Signer.sign(body, Math.floor(this.service.now() / 1000), [secret]),
+        [Pusher.SIGNATURE_HEADER]: Signer.sign(body, Math.floor(this.service.now() / 1000), [secret], { method: 'POST', path: `${target.url.pathname}${target.url.search}` }),
       }, this.options.timeoutMs);
     } catch (err) {
       this.counters.failed++;

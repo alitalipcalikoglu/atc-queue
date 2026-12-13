@@ -16,13 +16,13 @@ const SECRET = 's'.repeat(40);
 const KEY_HEX = 'ab'.repeat(32);
 
 /** Receiver: records requests, answers with `status` (a number, or a function of the attempt). */
-/** @type {{ seen: { headers: import('node:http').IncomingHttpHeaders, body: string }[], status: number|((n: number) => number), url: string }} */
+/** @type {{ seen: { method: string, path: string, headers: import('node:http').IncomingHttpHeaders, body: string }[], status: number|((n: number) => number), url: string }} */
 const receiver = { seen: [], status: 200, url: '' };
 const server = createServer((req, res) => {
   let body = '';
   req.on('data', (c) => { body += c; });
   req.on('end', () => {
-    receiver.seen.push({ headers: req.headers, body });
+    receiver.seen.push({ method: req.method ?? '', path: req.url ?? '', headers: req.headers, body });
     const s = typeof receiver.status === 'function' ? receiver.status(receiver.seen.length) : receiver.status;
     res.writeHead(s).end();
   });
@@ -89,7 +89,8 @@ test('push: due messages are POSTed signed, 2xx acks, pulls are refused, secret 
   assert.deepEqual([payload.queue, payload.attempt, payload.body], ['jobs', 1, { task: 'resize', id: 7 }]);
   assert.equal(req.headers['x-queue-name'], 'jobs');
   assert.equal(req.headers['x-queue-message-id'], payload.id);
-  assert.ok(Signer.verify([SECRET], req.body, String(req.headers['x-queue-signature'])), 'signature verifies with the queue secret');
+  assert.ok(Signer.verify([SECRET], req.body, String(req.headers['x-queue-signature']), { scope: { method: req.method, path: req.path } }), 'signature verifies with the queue secret, method and path');
+  assert.equal(Signer.verify([SECRET], req.body, String(req.headers['x-queue-signature']), { scope: { method: 'POST', path: '/elsewhere' } }), false, 'a captured signature does not transfer to another path');
   const pull = await app.inject({ method: 'POST', url: '/v1/queues/jobs/pull', headers: bearer(RW_KEY), payload: {} });
   assert.equal(pull.statusCode, 409);
   assert.match((await app.inject({ url: '/metrics', headers: bearer(ADMIN_KEY) })).body, /queue_push_deliveries_total\{result="ok"\} 1/);

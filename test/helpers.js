@@ -12,7 +12,7 @@ export const WORKER_KEY = 'w'.repeat(40);
 
 /** @param {Record<string, string>} [overrides] */
 export function testEnv(overrides = {}) {
-  return { PORT: '0', LOG_LEVEL: 'silent', DB_PATH: ':memory:', QUEUE_API_KEYS: `console:${ADMIN_KEY}:admin,app:${RW_KEY},dash:${READ_KEY}:read,mailer:${WORKER_KEY}:write:emails`, ...overrides };
+  return { PORT: '0', ALLOW_EPHEMERAL_PORT: 'true', ALLOW_INSECURE_URLS: 'true', LOG_LEVEL: 'silent', DB_PATH: ':memory:', QUEUE_API_KEYS: `console:${ADMIN_KEY}:admin,app:${RW_KEY},dash:${READ_KEY}:read,mailer:${WORKER_KEY}:write:emails`, ...overrides };
 }
 
 /** A clock tests move by hand. */

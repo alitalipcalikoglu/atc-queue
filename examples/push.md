@@ -39,7 +39,7 @@ content-type: application/json
 x-queue-name: thumbnails
 x-queue-message-id: msg_mgx1k2abc0123456789abcdef
 x-queue-attempt: 1
-x-queue-signature: t=1792141200,v1=5f0c…
+x-queue-signature: t=1792141200,v2=5f0c…
 ```
 
 ```json
@@ -51,13 +51,18 @@ Verify before doing any work (Node):
 ```js
 import { createHmac, timingSafeEqual } from 'node:crypto';
 
-function verify(secret, rawBody, header, toleranceSec = 300) {
+// v2 = HMAC-SHA256(secret, "<t>.POST\n<path?query>\n<raw body>"): the method, the request path with its
+// query string (no scheme or host) and the raw body, joined by newlines. Before 1.34 the tag was v1 over
+// "<t>.<raw body>" alone; a v1 verifier rejects every delivery now (see "Breaking changes" in the README).
+function verify(secret, method, pathWithQuery, rawBody, header, toleranceSec = 300) {
   const [tPart, ...sigs] = header.split(',');
   const t = Number(tPart.slice(2));
   if (!Number.isInteger(t) || Math.abs(Date.now() / 1000 - t) > toleranceSec) return false;
-  const expected = createHmac('sha256', secret).update(`${t}.${rawBody}`).digest();
-  return sigs.some((s) => { const given = Buffer.from(s.slice(3), 'hex'); return given.length === expected.length && timingSafeEqual(given, expected); });
+  const expected = createHmac('sha256', secret).update(`${t}.${method.toUpperCase()}\n${pathWithQuery}\n${rawBody}`).digest();
+  return sigs.some((s) => { if (!/^v2=[0-9a-f]{64}$/.test(s)) return false; const given = Buffer.from(s.slice(3), 'hex'); return given.length === expected.length && timingSafeEqual(given, expected); });
 }
+
+// Fastify: verify(secret, req.method, req.url, req.rawBody, req.headers['x-queue-signature'])
 ```
 
 Answer `2xx` when done: the message is acked and deleted. Any other status, a connection error or no answer within `PUSH_TIMEOUT_MS` counts as a failed delivery: the message comes back after the queue's backoff and is dead-lettered after `maxAttempts`, with the reason (`HTTP 500: …`) in `lastError`.

@@ -9,7 +9,7 @@ import { QueueError } from '../domain/errors.js';
  * everything including queue settings, purge, redrive and deletes.
  */
 export class ApiKeyAuth {
-  static GRANTS = Object.freeze({ read: ['read', 'readwrite', 'admin'], write: ['write', 'readwrite', 'admin'], admin: ['admin'] });
+  static GRANTS = CoreApiKeyAuth.GRANTS;
 
   /** @param {ApiKey[]} apiKeys */
   constructor(apiKeys) {

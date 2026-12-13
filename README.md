@@ -22,7 +22,7 @@ Tests and type check: `npm test`, `npm run typecheck`.
 - **Message**: JSON body, `priority`, optional `delaySec` and `dedupeKey`. States: `ready` (due), `delayed` (ready, not yet due), `leased`, `dead`.
 - **Pull** leases due messages (priority, then oldest) for `visibilitySec`; every delivery is an attempt. **Ack** deletes; **nack** makes it visible after `delaySec` or the backoff, or dead when attempts are used up (or `dead: true`); **extend** moves the lease end. An expired lease counts as a failed delivery.
 - **Dead letters** stay until redriven (attempts reset), deleted, purged or `DEAD_RETENTION_DAYS`.
-- **Push** (optional, `PUSH_SECRETS_KEY` set): a queue with `push: { url, secret, concurrency }` is delivered by the service itself. Due messages are leased and POSTed to `url` as `{ id, queue, attempt, priority, enqueuedAt, body }`, signed in `x-queue-signature` (`t=<unix>,v1=<hex HMAC-SHA256(secret, "<t>.<body>")>`, the webhook-out format). 2xx acks; any other answer or a timeout nacks, so backoff, `maxAttempts` and dead letters work as for pulls. Pulls on a push queue answer `409 INVALID_STATE`; `push: null` switches back. The secret is stored encrypted and never returned; the URL is SSRF-checked on every delivery after DNS resolution (https and public addresses by default; `PUSH_ALLOW_PRIVATE` only together with a `PUSH_ALLOWED_HOSTS` list, and a private address only for a listed host; link-local 169.254.0.0/16, fe80::/10 and cloud metadata addresses are always refused) and its address pinned per delivery.
+- **Push** (optional, `PUSH_SECRETS_KEY` set): a queue with `push: { url, secret, concurrency }` is delivered by the service itself. Due messages are leased and POSTed to `url` as `{ id, queue, attempt, priority, enqueuedAt, body }`, signed in `x-queue-signature` (`t=<unix>,v2=<hex HMAC-SHA256(secret, "<t>.POST\n<path?query>\n<body>")>`, the webhook-out format, bound to the receiver's path). 2xx acks; any other answer or a timeout nacks, so backoff, `maxAttempts` and dead letters work as for pulls. Pulls on a push queue answer `409 INVALID_STATE`; `push: null` switches back. The secret is stored encrypted and never returned; the URL is SSRF-checked on every delivery after DNS resolution (https and public addresses by default; `PUSH_ALLOW_PRIVATE` only together with a `PUSH_ALLOWED_HOSTS` list, and a private address only for a listed host; link-local 169.254.0.0/16, fe80::/10 and cloud metadata addresses are always refused) and its address pinned per delivery.
 - **Dedupe**: while a message with the key is in the queue, enqueuing the key again returns that message (`deduplicated: true`).
 
 ## API
@@ -36,14 +36,14 @@ Tests and type check: `npm test`, `npm run typecheck`.
 | POST | `/v1/queues/:name/purge` | admin | `{ state: ready\|dead\|all }` |
 | POST | `/v1/queues/:name/redrive` | admin | `{ ids }` or `{ all: true }` |
 | POST | `/v1/queues/:name/messages` | write | Enqueue one (`201`, or `200` deduplicated) |
-| POST | `/v1/queues/:name/messages/batch` | write | Enqueue up to `MAX_BATCH` in one transaction |
+| POST | `/v1/queues/:name/messages/batch` | write | Enqueue up to `MAX_BATCH` in one transaction; more is `413 BATCH_TOO_LARGE` |
 | GET | `/v1/queues/:name/messages` | read | Browse by `state`, cursor paging |
 | POST | `/v1/queues/:name/pull` | write | `{ max, visibilitySec, waitSec }` → leased messages with `leaseToken` |
 | POST | `/v1/queues/:name/messages/:id/ack` / `nack` / `extend` | write | Lease operations (`leaseToken`) |
 | GET / DELETE | `/v1/queues/:name/messages/:id` | read / admin | One message; delete one that is not leased |
 | GET | `/v1/stats` | read | Totals and per queue |
 
-Errors: `{ "error": { "code", "message" } }` — `VALIDATION_FAILED`, `INVALID_ARGUMENT` (400), `FORBIDDEN` (403), `QUEUE_NOT_FOUND`, `MESSAGE_NOT_FOUND` (404), `LEASE_LOST`, `QUEUE_FULL`, `QUEUE_NOT_EMPTY`, `INVALID_STATE`, `LIMIT_EXCEEDED` (409), `MESSAGE_TOO_LARGE` (413), `RATE_LIMITED` (429). Full contract: [openapi.yaml](openapi.yaml).
+Errors: `{ "error": { "code", "message" } }` — `VALIDATION_FAILED`, `INVALID_ARGUMENT`, `PUSH_DISABLED`, `INVALID_PUSH_URL` (400), `UNAUTHORIZED` (401), `FORBIDDEN` (403), `QUEUE_NOT_FOUND`, `MESSAGE_NOT_FOUND`, `NOT_FOUND` (404), `LEASE_LOST`, `QUEUE_FULL`, `QUEUE_NOT_EMPTY`, `INVALID_STATE`, `LIMIT_EXCEEDED` (409), `MESSAGE_TOO_LARGE`, `BATCH_TOO_LARGE` (413), `RATE_LIMITED` (429). Full contract: [openapi.yaml](openapi.yaml).
 
 ## Conventions
 
@@ -73,9 +73,14 @@ Producing, consuming with a worker loop, retries and dead letters, scoped keys: 
 | `WEBHOOK_OUT_URL`, `WEBHOOK_OUT_API_KEY`, `WEBHOOK_OUT_TIMEOUT_MS` | empty, empty, `5000` | Publish events to atc-webhook-out (URL and key both or neither; a `publish` key) |
 | `AUDIT_URL`, `AUDIT_API_KEY` | empty | Forward audit events (both or neither) |
 
+## Breaking changes
+
+- **1.34: push signatures bind method and path.** `x-queue-signature` tags are now `v2 = HMAC-SHA256(secret, "<t>.POST\n<path?query>\n<body>")` instead of `v1` over the body alone, so a signature captured on one receiver path cannot be replayed against another within the 300 s window. Receivers must include `POST` and the request path with its query string when verifying, see [examples/push.md](examples/push.md); a receiver still checking `v1` rejects every delivery until it is updated. Queue secrets are unchanged.
+- **1.34: a batch over `MAX_BATCH` is `413 BATCH_TOO_LARGE`** (was `400 VALIDATION_FAILED`), the platform's one code for an oversize batch.
+
 ## Security notes
 
-- Every route checks the key's role and queue scope; scoped keys see only their queues in lists, stats and metrics.
+- Every route checks the key's role (`read` | `write` | `readwrite` | `admin`, the platform scheme) before body validation, so a key without the role gets `403 FORBIDDEN` first, and its queue scope; scoped keys see only their queues in lists, stats and metrics.
 - Lease tokens are random and returned only to the puller; ack/nack/extend are fenced on them.
 - Message bodies are opaque JSON, never logged or audited.
 

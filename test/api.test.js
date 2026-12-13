@@ -103,13 +103,15 @@ test('API: long-poll pull returns as soon as a message arrives; body caps', asyn
   assert.deepEqual([big.statusCode, json(big).error.code], [413, 'MESSAGE_TOO_LARGE']);
 });
 
-test('API: pull max and batch size over MAX_BATCH are validation errors, not conflicts', async (t) => {
+test('API: pull max over MAX_BATCH is a validation error; a batch over MAX_BATCH is 413 BATCH_TOO_LARGE', async (t) => {
   const { app } = await buildApp({ MAX_BATCH: '3' });
   t.after(() => app.close());
   await app.inject({ method: 'PUT', url: '/v1/queues/q', headers: bearer(ADMIN_KEY), payload: {} });
   const pull = await app.inject({ method: 'POST', url: '/v1/queues/q/pull', headers: bearer(RW_KEY), payload: { max: 4 } });
   assert.deepEqual([pull.statusCode, json(pull).error.code], [400, 'VALIDATION_FAILED']);
   const batch = await app.inject({ method: 'POST', url: '/v1/queues/q/messages/batch', headers: bearer(RW_KEY), payload: { messages: [{ body: 1 }, { body: 2 }, { body: 3 }, { body: 4 }] } });
-  assert.deepEqual([batch.statusCode, json(batch).error.code], [400, 'VALIDATION_FAILED']);
+  assert.deepEqual([batch.statusCode, json(batch).error.code], [413, 'BATCH_TOO_LARGE'], 'the platform code for an oversize batch');
   assert.equal((await app.inject({ method: 'POST', url: '/v1/queues/q/pull', headers: bearer(RW_KEY), payload: { max: 3 } })).statusCode, 200);
+  const denied = await app.inject({ method: 'POST', url: '/v1/queues/q/messages/batch', headers: bearer(READ_KEY), payload: { nonsense: true } });
+  assert.deepEqual([denied.statusCode, json(denied).error.code], [403, 'FORBIDDEN'], 'the role check runs before validation');
 });
