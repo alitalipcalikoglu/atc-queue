@@ -185,9 +185,10 @@ export class QueueApi {
 
     api.post('/queues/:name/messages/:id/nack', { ...write, schema: { params: Schemas.messageParams, body: Schemas.nack } }, async (request) => {
       const b = /** @type {any} */ (request.body);
-      const outcome = s.nack(q(request), mid(request), b.leaseToken, { delaySec: b.delaySec, error: b.error, dead: b.dead });
+      // The message may have moved to the dead-letter queue: the answer shows it where it is now (`message.queue`).
+      const r = s.nackOne(q(request), mid(request), b.leaseToken, { delaySec: b.delaySec, error: b.error, dead: b.dead });
       this.counters.nacked++;
-      return { outcome, message: Views.message(s.message(q(request), mid(request)), now()) };
+      return { outcome: r.outcome, message: Views.message(r.message, now()) };
     });
 
     api.post('/queues/:name/messages/:id/extend', { ...write, schema: { params: Schemas.messageParams, body: Schemas.extend } }, async (request) => {

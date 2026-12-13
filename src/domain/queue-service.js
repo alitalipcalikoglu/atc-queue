@@ -301,8 +301,13 @@ export class QueueService {
    * @param {{ delaySec?: number, error?: string, dead?: boolean }} o
    * @returns {'retry'|'dead'}
    */
-  nack(queue, id, token, { delaySec, error, dead = false }) {
-    return this.db.transaction(() => {
+  nack(queue, id, token, o) {
+    return this.db.transaction(() => this.#nack(queue, id, token, o));
+  }
+
+  /** The nack itself, for callers already inside a transaction (the database allows no nesting). @type {QueueService['nack']} */
+  #nack(queue, id, token, { delaySec, error, dead = false }) {
+    {
       const q = this.queue(queue);
       const m = this.store.get(queue, id);
       if (!m || m.state !== 'leased' || m.lease_token !== token) throw this.#lost(queue, id);
@@ -317,6 +322,24 @@ export class QueueService {
       this.store.retry(queue, id, token, now + (delaySec !== undefined ? delaySec * 1000 : QueueStore.backoffMs(m.attempts, rules.backoffBaseSec, rules.backoffMaxSec)), err);
       this.store.bump(queue, 'nacked', 1);
       return 'retry';
+    }
+  }
+
+  /**
+   * One nack together with the message as it is afterwards: still in `queue` (retrying, or dead in
+   * place), or in the queue's dead-letter queue when the nack moved it there. The HTTP route needs
+   * both in one transaction; `nack` alone answers only the outcome.
+   * @param {string} queue @param {string} id @param {string} token
+   * @param {{ delaySec?: number, error?: string, dead?: boolean }} o
+   * @returns {{ outcome: 'retry'|'dead', message: MessageRow }}
+   */
+  nackOne(queue, id, token, o) {
+    return this.db.transaction(() => {
+      const outcome = this.#nack(queue, id, token, o);
+      const dlq = this.queue(queue).dead_letter_queue;
+      const message = this.store.get(queue, id) ?? (dlq ? this.store.get(dlq, id) : undefined);
+      if (!message) throw new QueueError('MESSAGE_NOT_FOUND', `message ${id} is not in "${queue}"`);
+      return { outcome, message };
     });
   }
 

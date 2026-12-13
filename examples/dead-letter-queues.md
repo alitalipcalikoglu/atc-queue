@@ -23,7 +23,8 @@ A message moves when it dies for any reason: attempts used up (`reason: "attempt
 `dead: true` (`"nack"`), a lease that ran out on the last attempt (`"lease"`), or its TTL passed
 (`"expired"`, see [Message TTL](ttl.md)). It keeps its id and body; `attempts` is reset to 0, the
 dedupe key and TTL are dropped (they belonged to the origin queue), and `meta.origin` records where
-it came from:
+it came from. A `nack` with `dead: true` that moves the message answers `outcome: "dead"` with the
+message as it now sits in the dead-letter queue (`message.queue` is the dead-letter queue):
 
 ```bash
 qcurl "$QUEUE/v1/queues/emails-dlq/messages?limit=50"

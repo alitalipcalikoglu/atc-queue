@@ -403,7 +403,7 @@ paths:
             schema: { type: object, additionalProperties: false, required: [leaseToken], properties: { leaseToken: { $ref: "#/components/schemas/LeaseToken" }, delaySec: { type: integer, minimum: 0, maximum: 1209600 }, error: { type: string, maxLength: 1000 }, dead: { type: boolean } } }
       responses:
         "200":
-          description: What happened, and the message afterwards.
+          description: What happened, and the message afterwards. When the nack dead-lettered it into the queue's `deadLetterQueue`, `message` is the message as it now sits there (`message.queue` names the dead-letter queue, `message.meta.origin` this queue).
           content:
             application/json:
               schema: { type: object, required: [outcome, message], properties: { outcome: { type: string, enum: [retry, dead] }, message: { $ref: "#/components/schemas/Message" } } }

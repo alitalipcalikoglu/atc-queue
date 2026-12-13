@@ -91,7 +91,9 @@ test('dead-letter queues: dead messages move with their origin, redrive back ret
   // Three ways to die: explicit nack dead, attempts used up, lease expiry on the last attempt.
   const ids = json(await app.inject({ method: 'POST', url: '/v1/queues/jobs/messages/batch', headers: W, payload: { messages: [{ body: 'nack' }, { body: 'attempts', dedupeKey: 'k1' }, { body: 'lease' }] } })).items.map((/** @type {{ message: { id: string } }} */ i) => i.message.id);
   let pulled = json(await app.inject({ method: 'POST', url: '/v1/queues/jobs/pull', headers: W, payload: { max: 3 } })).messages;
-  await app.inject({ method: 'POST', url: `/v1/queues/jobs/messages/${ids[0]}/nack`, headers: W, payload: { leaseToken: pulled[0].leaseToken, dead: true, error: 'bad payload' } });
+  res = await app.inject({ method: 'POST', url: `/v1/queues/jobs/messages/${ids[0]}/nack`, headers: W, payload: { leaseToken: pulled[0].leaseToken, dead: true, error: 'bad payload' } });
+  assert.equal(res.statusCode, 200, 'a nack that moves the message to the DLQ still answers 200');
+  assert.deepEqual([json(res).outcome, json(res).message.queue, json(res).message.meta.origin.reason, json(res).message.state], ['dead', 'jobs-dlq', 'nack', 'ready'], 'the answer shows the message where it is now');
   await app.inject({ method: 'POST', url: `/v1/queues/jobs/messages/${ids[1]}/nack`, headers: W, payload: { leaseToken: pulled[1].leaseToken, error: 'first' } });
   clock.advance(11_000);
   service.maintain();
