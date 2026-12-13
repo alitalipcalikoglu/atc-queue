@@ -9,6 +9,9 @@ qcurl -X POST $QUEUE/v1/queues/emails/messages -d '{ "body": { "to": "ayse@examp
 - `priority`: −100…100, higher first; ties go to the oldest due message.
 - `delaySec`: invisible until then (`state: "delayed"`), up to 14 days.
 - `dedupeKey`: while a message with that key is in the queue (ready, delayed, leased or dead), enqueuing it again answers `200` with that message and `deduplicated: true`. After it is acked or deleted the key is free again. Use it to make producers safe to retry.
+- `ttlSec`: the message expires after this many seconds if not consumed (`expiresAt`); 0 = never; omitted = the queue's `defaultTtlSec`. Must exceed `delaySec`. See [Message TTL](ttl.md).
+
+A queue that is full answers `429 QUEUE_FULL` with `details: { depth, limit }`, whether the limit is the queue's own `maxDepth` or the server's `MAX_QUEUE_DEPTH`: back off and retry later.
 
 ## Batch
 
@@ -16,4 +19,4 @@ qcurl -X POST $QUEUE/v1/queues/emails/messages -d '{ "body": { "to": "ayse@examp
 qcurl -X POST $QUEUE/v1/queues/emails/messages/batch -d '{ "messages": [ { "body": 1 }, { "body": 2, "delaySec": 600 } ] }'
 ```
 
-One transaction; up to `MAX_BATCH` (100). A batch that would exceed `MAX_QUEUE_DEPTH` is refused as a whole (`409 QUEUE_FULL`).
+One transaction; up to `MAX_BATCH` (100). A batch that would exceed the queue's `maxDepth` or `MAX_QUEUE_DEPTH` is refused as a whole (`429 QUEUE_FULL`).

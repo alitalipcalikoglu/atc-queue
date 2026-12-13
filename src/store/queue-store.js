@@ -10,8 +10,10 @@ import { Ids } from '@atc-web/atc-service-core/ids';
  * never get the same message; every lease-holder write is fenced on the lease token.
  */
 export class QueueStore {
-  static Q = 'name, description, visibility_sec, max_attempts, backoff_base_sec, backoff_max_sec, paused, created_by, created_at, updated_at, push_url, push_secret, push_concurrency';
-  static M = 'seq, id, queue, body, priority, dedupe_key, state, attempts, available_at, lease_token, lease_until, last_error, enqueued_by, enqueued_at, dead_at';
+  static Q = 'name, description, visibility_sec, max_attempts, backoff_base_sec, backoff_max_sec, paused, created_by, created_at, updated_at, push_url, push_secret, push_concurrency, default_ttl_sec, dead_letter_queue, max_depth, push_retry, push_timeout_ms';
+  static M = 'seq, id, queue, body, priority, dedupe_key, state, attempts, available_at, lease_token, lease_until, last_error, enqueued_by, enqueued_at, dead_at, expires_at, meta';
+  /** Rows a sweep handles per run, so one maintenance tick stays short. */
+  static SWEEP_LIMIT = 1_000;
 
   /** @param {Database} db */
   constructor(db) {
@@ -19,15 +21,18 @@ export class QueueStore {
     const { Q, M } = QueueStore;
     const fenced = "WHERE queue = ? AND id = ? AND lease_token = ? AND state = 'leased'";
     this.stmt = {
-      upsertQueue: db.prepare(`INSERT INTO queues (${Q}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      upsertQueue: db.prepare(`INSERT INTO queues (${Q}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(name) DO UPDATE SET description = excluded.description, visibility_sec = excluded.visibility_sec, max_attempts = excluded.max_attempts, backoff_base_sec = excluded.backoff_base_sec, backoff_max_sec = excluded.backoff_max_sec, paused = excluded.paused, updated_at = excluded.updated_at,
-          push_url = excluded.push_url, push_secret = excluded.push_secret, push_concurrency = excluded.push_concurrency`),
+          push_url = excluded.push_url, push_secret = excluded.push_secret, push_concurrency = excluded.push_concurrency,
+          default_ttl_sec = excluded.default_ttl_sec, dead_letter_queue = excluded.dead_letter_queue, max_depth = excluded.max_depth, push_retry = excluded.push_retry, push_timeout_ms = excluded.push_timeout_ms`),
+      clearDlqRefs: db.prepare('UPDATE queues SET dead_letter_queue = NULL WHERE dead_letter_queue = ?'),
+      dlqUsers: db.prepare('SELECT name FROM queues WHERE dead_letter_queue = ? ORDER BY name'),
       pushQueues: db.prepare(`SELECT ${Q} FROM queues WHERE push_url IS NOT NULL AND paused = 0 ORDER BY name`),
       queue: db.prepare(`SELECT ${Q} FROM queues WHERE name = ?`),
       queues: db.prepare(`SELECT ${Q} FROM queues ORDER BY name`),
       queueCount: db.prepare('SELECT COUNT(*) AS n FROM queues'),
       deleteQueue: db.prepare('DELETE FROM queues WHERE name = ?'),
-      insert: db.prepare(`INSERT INTO messages (id, queue, body, priority, dedupe_key, state, attempts, available_at, enqueued_by, enqueued_at) VALUES (?, ?, ?, ?, ?, 'ready', 0, ?, ?, ?)`),
+      insert: db.prepare(`INSERT INTO messages (id, queue, body, priority, dedupe_key, state, attempts, available_at, enqueued_by, enqueued_at, expires_at) VALUES (?, ?, ?, ?, ?, 'ready', 0, ?, ?, ?, ?)`),
       byDedupe: db.prepare(`SELECT ${M} FROM messages WHERE queue = ? AND dedupe_key = ?`),
       get: db.prepare(`SELECT ${M} FROM messages WHERE queue = ? AND id = ?`),
       depth: db.prepare('SELECT COUNT(*) AS n FROM messages WHERE queue = ?'),
@@ -38,9 +43,16 @@ export class QueueStore {
       extend: db.prepare(`UPDATE messages SET lease_until = ? ${fenced}`),
       retry: db.prepare(`UPDATE messages SET state = 'ready', available_at = ?, lease_token = NULL, lease_until = NULL, last_error = ? ${fenced}`),
       bury: db.prepare(`UPDATE messages SET state = 'dead', dead_at = ?, lease_token = NULL, lease_until = NULL, last_error = ? ${fenced}`),
-      expired: db.prepare(`SELECT m.seq, m.queue, m.id, m.attempts, q.max_attempts, q.backoff_base_sec, q.backoff_max_sec FROM messages m JOIN queues q ON q.name = m.queue WHERE m.state = 'leased' AND m.lease_until < ?`),
+      expiredLeases: db.prepare(`SELECT ${M} FROM messages WHERE state = 'leased' AND lease_until < ? ORDER BY lease_until LIMIT ?`),
       expireRetry: db.prepare("UPDATE messages SET state = 'ready', available_at = ?, lease_token = NULL, lease_until = NULL, last_error = 'lease expired' WHERE seq = ? AND state = 'leased'"),
       expireBury: db.prepare("UPDATE messages SET state = 'dead', dead_at = ?, lease_token = NULL, lease_until = NULL, last_error = 'lease expired' WHERE seq = ? AND state = 'leased'"),
+      // TTL sweep: ready (due or delayed) messages past their expiry. Leased ones are left to their consumer.
+      expiredMessages: db.prepare(`SELECT ${M} FROM messages WHERE state = 'ready' AND expires_at IS NOT NULL AND expires_at <= ? ORDER BY expires_at LIMIT ?`),
+      deleteSeq: db.prepare('DELETE FROM messages WHERE seq = ?'),
+      // Move into a dead-letter queue: same id, attempts reset, dedupe key and TTL dropped (they belonged to the origin queue).
+      moveToDlq: db.prepare("UPDATE messages SET queue = ?, state = 'ready', attempts = 0, available_at = ?, lease_token = NULL, lease_until = NULL, dead_at = NULL, dedupe_key = NULL, expires_at = NULL, meta = ? WHERE seq = ?"),
+      originCandidates: db.prepare(`SELECT ${M} FROM messages WHERE queue = ? AND state = 'ready' AND meta IS NOT NULL AND json_extract(meta, '$.origin') IS NOT NULL ORDER BY seq`),
+      moveBack: db.prepare("UPDATE messages SET queue = ?, state = 'ready', attempts = 0, available_at = ?, last_error = NULL, meta = ? WHERE seq = ? AND state = 'ready'"),
       redriveOne: db.prepare("UPDATE messages SET state = 'ready', attempts = 0, available_at = ?, dead_at = NULL, last_error = NULL WHERE queue = ? AND id = ? AND state = 'dead'"),
       redriveAll: db.prepare("UPDATE messages SET state = 'ready', attempts = 0, available_at = ?, dead_at = NULL, last_error = NULL WHERE queue = ? AND state = 'dead'"),
       deleteMessage: db.prepare("DELETE FROM messages WHERE queue = ? AND id = ? AND state <> 'leased'"),
@@ -51,6 +63,7 @@ export class QueueStore {
       counters: db.prepare('SELECT name, value FROM counters WHERE queue = ?'),
       allCounters: db.prepare('SELECT queue, name, value FROM counters'),
       states: db.prepare("SELECT queue, CASE WHEN state = 'ready' AND available_at > ? THEN 'delayed' ELSE state END AS s, COUNT(*) AS n FROM messages GROUP BY queue, s"),
+      depths: db.prepare('SELECT queue, COUNT(*) AS n FROM messages GROUP BY queue'),
       oldestReady: db.prepare("SELECT queue, MIN(available_at) AS t FROM messages WHERE state = 'ready' AND available_at <= ? GROUP BY queue"),
     };
   }
@@ -62,8 +75,13 @@ export class QueueStore {
 
   /** @param {QueueRow} q */
   upsertQueue(q) {
-    this.stmt.upsertQueue.run(q.name, q.description, q.visibility_sec, q.max_attempts, q.backoff_base_sec, q.backoff_max_sec, q.paused, q.created_by, q.created_at, q.updated_at, q.push_url, q.push_secret, q.push_concurrency);
+    this.stmt.upsertQueue.run(q.name, q.description, q.visibility_sec, q.max_attempts, q.backoff_base_sec, q.backoff_max_sec, q.paused, q.created_by, q.created_at, q.updated_at, q.push_url, q.push_secret, q.push_concurrency, q.default_ttl_sec, q.dead_letter_queue, q.max_depth, q.push_retry, q.push_timeout_ms);
   }
+
+  /** Queues that dead-letter into `name`. @param {string} name */
+  dlqUsers(name) { return /** @type {{ name: string }[]} */ (this.stmt.dlqUsers.all(name)).map((r) => r.name); }
+  /** A deleted dead-letter queue leaves its users dead-lettering in place again. @param {string} name */
+  clearDlqRefs(name) { return Number(this.stmt.clearDlqRefs.run(name).changes); }
 
   /** Unpaused queues in push mode. @returns {QueueRow[]} */
   pushQueues() { return /** @type {QueueRow[]} */ (this.stmt.pushQueues.all()); }
@@ -79,7 +97,7 @@ export class QueueStore {
   depth(queue) { return Number(/** @type {{ n: number }} */ (this.stmt.depth.get(queue)).n); }
 
   /**
-   * @param {{ queue: string, body: string, priority: number, dedupeKey: string|null, availableAt: number, by: string }} m
+   * @param {{ queue: string, body: string, priority: number, dedupeKey: string|null, availableAt: number, expiresAt: number|null, by: string }} m
    * @param {number} now
    * @returns {{ row: MessageRow, deduplicated: boolean }}
    */
@@ -89,7 +107,7 @@ export class QueueStore {
       if (existing) return { row: existing, deduplicated: true };
     }
     const id = QueueStore.newId();
-    this.stmt.insert.run(id, m.queue, m.body, m.priority, m.dedupeKey, m.availableAt, m.by, now);
+    this.stmt.insert.run(id, m.queue, m.body, m.priority, m.dedupeKey, m.availableAt, m.by, now, m.expiresAt);
     this.bump(m.queue, 'enqueued', 1);
     return { row: /** @type {MessageRow} */ (this.get(m.queue, id)), deduplicated: false };
   }
@@ -124,22 +142,43 @@ export class QueueStore {
   /** @param {string} queue @param {string} id @param {string} token @param {number} now @param {string|null} error */
   bury(queue, id, token, now, error) { return Number(this.stmt.bury.run(now, error, queue, id, token).changes) === 1; }
 
+  /** Leased messages whose lease ran out, oldest first. @param {number} now @returns {MessageRow[]} */
+  expiredLeases(now) { return /** @type {MessageRow[]} */ (this.stmt.expiredLeases.all(now, QueueStore.SWEEP_LIMIT)); }
+  /** Ready messages past their TTL, soonest first. @param {number} now @returns {MessageRow[]} */
+  expiredMessages(now) { return /** @type {MessageRow[]} */ (this.stmt.expiredMessages.all(now, QueueStore.SWEEP_LIMIT)); }
+  /** A lease that ran out, back to ready at `at`. @param {number} seq @param {number} at */
+  expireRetry(seq, at) { return Number(this.stmt.expireRetry.run(at, seq).changes) === 1; }
+  /** A lease that ran out on the last attempt: dead in place. @param {number} seq @param {number} now */
+  expireBury(seq, now) { return Number(this.stmt.expireBury.run(now, seq).changes) === 1; }
+  /** @param {number} seq */
+  deleteSeq(seq) { return Number(this.stmt.deleteSeq.run(seq).changes) === 1; }
+
   /**
-   * Leases that ran out: the delivery counts; back to ready with backoff, or dead when the
-   * attempts are used up.
-   * @param {number} now
+   * Move a message into a dead-letter queue, keeping its id and body; `meta.origin` says where it
+   * came from and why.
+   * @param {MessageRow} m @param {string} dlq @param {import('../types.js').MessageOrigin} origin @param {number} now
    */
-  reclaim(now) {
-    return this.db.transaction(() => {
-      let retried = 0;
-      let buried = 0;
-      for (const m of /** @type {{ seq: number, queue: string, attempts: number, max_attempts: number, backoff_base_sec: number, backoff_max_sec: number }[]} */ (this.stmt.expired.all(now))) {
-        if (m.attempts >= m.max_attempts) { this.stmt.expireBury.run(now, m.seq); this.bump(m.queue, 'dead', 1); buried++; }
-        else { this.stmt.expireRetry.run(now + QueueStore.backoffMs(m.attempts, m.backoff_base_sec, m.backoff_max_sec), m.seq); this.bump(m.queue, 'expired', 1); retried++; }
-      }
-      return { retried, buried };
-    });
+  moveToDlq(m, dlq, origin, now) {
+    const meta = /** @type {import('../types.js').MessageMeta} */ (m.meta ? JSON.parse(m.meta) : {});
+    this.stmt.moveToDlq.run(dlq, now, JSON.stringify({ ...meta, origin }), m.seq);
+    this.bump(dlq, 'dead_lettered', 1);
   }
+
+  /** Ready messages of a dead-letter queue that remember their origin. @param {string} dlq @returns {MessageRow[]} */
+  originCandidates(dlq) { return /** @type {MessageRow[]} */ (this.stmt.originCandidates.all(dlq)); }
+
+  /**
+   * Send a dead-lettered message back to its origin queue: attempts reset, `meta.origin` becomes
+   * `meta.redrivenFrom`.
+   * @param {MessageRow} m @param {string} origin @param {number} now
+   */
+  moveBack(m, origin, now) {
+    const { origin: _o, ...rest } = /** @type {import('../types.js').MessageMeta} */ (JSON.parse(/** @type {string} */ (m.meta)));
+    return Number(this.stmt.moveBack.run(origin, now, JSON.stringify({ ...rest, redrivenFrom: m.queue }), m.seq).changes) === 1;
+  }
+
+  /** Messages (any state) per queue. @returns {Map<string, number>} */
+  depths() { return new Map(/** @type {{ queue: string, n: number }[]} */ (this.stmt.depths.all()).map((r) => [r.queue, Number(r.n)])); }
 
   /** Exponential backoff after `attempts` deliveries. @param {number} attempts @param {number} baseSec @param {number} maxSec */
   static backoffMs(attempts, baseSec, maxSec) {

@@ -50,8 +50,34 @@
  * @property {boolean} allowHttp      Permit http:// push URLs.
  * @property {boolean} allowPrivate   Permit push URLs on private or loopback addresses.
  * @property {string[]} allowedHosts  Host allowlist (exact or parent domain); empty = any public host.
- * @property {number} timeoutMs       Per delivery.
+ * @property {number} timeoutMs       Per delivery, unless the queue sets its own `push.timeoutMs`.
+ * @property {number} maxTimeoutMs    Largest `push.timeoutMs` a queue may set; the shutdown budget is sized against it.
  * @property {number} intervalMs      How often push queues are scanned for due messages.
+ */
+
+/**
+ * Retry policy of a push queue, separate from the pull settings: `maxAttempts` deliveries, the delay
+ * after attempt n being `min(backoffBaseSec × 2^(n-1), backoffCapSec)` seconds.
+ * @typedef {object} PushRetry
+ * @property {number} maxAttempts
+ * @property {number} backoffBaseSec
+ * @property {number} backoffCapSec
+ */
+
+/**
+ * Where a message in a dead-letter queue came from.
+ * @typedef {object} MessageOrigin
+ * @property {string} queue
+ * @property {number} attempts
+ * @property {string|null} lastError
+ * @property {'attempts'|'nack'|'expired'|'lease'} reason  Used-up attempts, an explicit `dead: true`, TTL expiry, or a lease that ran out on the last attempt.
+ * @property {string} at  ISO date-time.
+ */
+
+/**
+ * @typedef {object} MessageMeta
+ * @property {MessageOrigin} [origin]       Set while the message sits in a dead-letter queue.
+ * @property {string} [redrivenFrom]        The dead-letter queue it came back from.
  */
 
 /**
@@ -66,6 +92,11 @@
  * @property {string|null} push_url    Push mode: due messages are POSTed here; pulls are refused.
  * @property {string|null} push_secret Sealed (SecretBox) signing secret.
  * @property {number} push_concurrency Deliveries in flight at once.
+ * @property {number} default_ttl_sec  0 = messages do not expire.
+ * @property {string|null} dead_letter_queue  Dead messages are moved here; null = they stay as state `dead`.
+ * @property {number} max_depth        0 = unlimited (MAX_QUEUE_DEPTH still applies).
+ * @property {string|null} push_retry  JSON {@link PushRetry}; null = the pull settings (`max_attempts`, backoff).
+ * @property {number|null} push_timeout_ms  null = PUSH_TIMEOUT_MS.
  * @property {string} created_by
  * @property {number} created_at
  * @property {number} updated_at
@@ -88,6 +119,8 @@
  * @property {number} enqueued_at
  * @property {number|null} dead_at
  * @property {number} seq
+ * @property {number|null} expires_at  null = never.
+ * @property {string|null} meta        JSON {@link MessageMeta}.
  */
 
 /** @typedef {import('fastify').FastifyBaseLogger} Logger */

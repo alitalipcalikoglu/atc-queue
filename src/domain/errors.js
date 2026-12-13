@@ -5,7 +5,8 @@ export class QueueError extends Error {
     QUEUE_NOT_FOUND: 404,
     MESSAGE_NOT_FOUND: 404,
     QUEUE_NOT_EMPTY: 409,
-    QUEUE_FULL: 409,
+    // 429: the producer should back off and retry, like a rate limit (was 409 before 1.38).
+    QUEUE_FULL: 429,
     LIMIT_EXCEEDED: 409,
     BATCH_TOO_LARGE: 413,
     LEASE_LOST: 409,

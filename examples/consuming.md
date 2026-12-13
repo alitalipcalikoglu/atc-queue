@@ -37,6 +37,8 @@ for (;;) {
 }
 ```
 
+Settling many messages at once: [Batch ack and nack](batch-ack.md).
+
 ## Pitfalls
 
 - Delivery is **at least once**: a worker that crashes after doing the work but before acking will see the message again. Make handlers idempotent.

@@ -14,4 +14,6 @@ qadmin -X POST $QUEUE/v1/queues/emails/redrive -d '{ "ids": ["msg_a...", "msg_b.
 
 Redriven messages are ready at once with `attempts` reset to 0.
 
+To keep dead messages out of the working queue altogether, give it a `deadLetterQueue`: see [Dead-letter queues](dead-letter-queues.md).
+
 A lease that expires counts as a failed delivery (`lastError: "lease expired"`); the reaper runs every `REAP_MS` (1 s).

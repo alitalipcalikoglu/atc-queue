@@ -1,12 +1,16 @@
 openapi: 3.1.0
 info:
   title: atc-queue
-  version: "1.0.0"
+  version: "1.1.0"
   description: >
     Durable SQLite message queue for service-to-service work. At-least-once delivery: a pulled
     message is leased (invisible) until acked (deleted), nacked (visible again after a backoff) or
     its lease expires; after `maxAttempts` deliveries it becomes a dead letter until redriven,
-    deleted, purged or expired (`DEAD_RETENTION_DAYS`).
+    deleted, purged or expired (`DEAD_RETENTION_DAYS`), or, when the queue names a `deadLetterQueue`,
+    it is moved there as a ready message that remembers its origin (`meta.origin`) and can be
+    redriven back. Since 1.38 a message may carry a TTL (`ttlSec`, or the queue's `defaultTtlSec`),
+    a queue may cap its own depth (`maxDepth`, `429 QUEUE_FULL`), ack and nack take batches of
+    receipts, and a push queue may set its own retry policy and timeout.
 
 
     Auth: `Authorization: Bearer <api-key>` on every `/v1/*` and `/metrics` route. Roles: `read`
@@ -70,7 +74,7 @@ paths:
                   service: { type: string, const: atc-queue }
                   version: { type: string }
                   apiVersion: { type: string, const: v1 }
-                  capabilities: { type: array, items: { type: string }, description: "`leases`, `delays`, `priorities`, `dedupe`, `dead-letters`, `long-poll`, `queue-scoped-keys`." }
+                  capabilities: { type: array, items: { type: string }, description: "`leases`, `delays`, `priorities`, `dedupe`, `dead-letters`, `long-poll`, `queue-scoped-keys`, `ttl`, `batch-ack`, `dead-letter-queues`, `max-depth`, and with PUSH_SECRETS_KEY `push`, `push-retry`." }
                   schemaVersion: { type: integer }
                   serviceCore: { type: string }
   /metrics:
@@ -81,7 +85,7 @@ paths:
       tags: [ops]
       x-stack-visibility: operational
       responses:
-        "200": { description: "`queue_messages{queue,state}`, `queue_oldest_ready_seconds{queue}`, `queue_events_total{queue,event}` (persisted lifetime counters: enqueued, delivered, acked, nacked, expired, dead, redriven), `queue_process_uptime_seconds`.", content: { text/plain: { schema: { type: string } } } }
+        "200": { description: "`queue_messages{queue,state}`, `queue_depth{queue}` (every state, what maxDepth counts), `queue_expired_total{queue}` (TTL expiries, persisted), `queue_oldest_ready_seconds{queue}`, `queue_events_total{queue,event}` (persisted lifetime counters: enqueued, delivered, acked, nacked, expired, dead, dead_lettered, ttl_expired, redriven), `queue_process_uptime_seconds`; with push: `queue_push_deliveries_total{result}` and the histograms `queue_push_duration_seconds{queue}` and `queue_push_lag_seconds{queue}`.", content: { text/plain: { schema: { type: string } } } }
         "401": { $ref: "#/components/responses/Unauthorized" }
         "403": { $ref: "#/components/responses/Forbidden" }
 
@@ -105,9 +109,12 @@ paths:
       operationId: atc-queue.queues.upsert
       summary: Create a queue or change its settings (admin)
       description: >-
-        Omitted fields keep their current value (defaults on create - visibility 30 s, 5 attempts, backoff 5 s doubling to 900 s).
-        `push` switches the queue to push delivery (needs PUSH_SECRETS_KEY on the server; `secret` is required the first time and
-        kept when omitted later), `push: null` back to pulling. 400 `PUSH_DISABLED` or `INVALID_PUSH_URL`.
+        Omitted fields keep their current value (defaults on create - visibility 30 s, 5 attempts, backoff 5 s doubling to 900 s,
+        no TTL, no dead-letter queue, no own depth cap). `deadLetterQueue` must name another existing queue that does not
+        dead-letter back into this one (400 `INVALID_ARGUMENT`); `null` detaches it. `push` switches the queue to push delivery
+        (needs PUSH_SECRETS_KEY on the server; `secret` is required the first time and kept when omitted later; `retry` and
+        `timeoutMs` are kept when omitted and cleared with `null`), `push: null` back to pulling. 400 `PUSH_DISABLED` or
+        `INVALID_PUSH_URL`.
       tags: [queues]
       requestBody:
         content:
@@ -143,7 +150,7 @@ paths:
     delete:
       operationId: atc-queue.queues.delete
       summary: Delete a queue (admin)
-      description: Refused with `409 QUEUE_NOT_EMPTY` while it holds messages, unless `force=true` (all messages are deleted with it).
+      description: Refused with `409 QUEUE_NOT_EMPTY` while it holds messages or is the `deadLetterQueue` of other queues (`details.users`), unless `force=true` (all messages are deleted with it and the users dead-letter in place again).
       tags: [queues]
       parameters:
         - { name: force, in: query, schema: { type: string, enum: ["true", "false"] } }
@@ -181,14 +188,18 @@ paths:
       operationId: atc-queue.queues.redrive
       parameters:
         - $ref: '#/components/parameters/IdempotencyKeyHeader'
-      summary: Move dead letters back to ready (admin)
-      description: Attempts are reset. Pass `ids` for some, or `all` for every dead letter of the queue.
+      summary: Move dead letters back to ready, or dead-lettered messages back to their origin queue (admin)
+      description: >-
+        Attempts are reset. Pass `ids` for some, or `all` for every dead letter of the queue. With `back: true` the queue is
+        treated as a dead-letter queue: its ready messages that carry `meta.origin` are moved back to the queue they came from
+        (same id, `meta.origin` becomes `meta.redrivenFrom`); a message whose origin queue no longer exists stays. The count
+        covers only what moved.
       tags: [queues]
       requestBody:
         required: true
         content:
           application/json:
-            schema: { type: object, additionalProperties: false, properties: { ids: { type: array, minItems: 1, maxItems: 1000, items: { $ref: "#/components/schemas/MessageId" } }, all: { const: true } } }
+            schema: { type: object, additionalProperties: false, properties: { ids: { type: array, minItems: 1, maxItems: 1000, items: { $ref: "#/components/schemas/MessageId" } }, all: { const: true }, back: { type: boolean, description: Send dead-lettered messages back to their origin queues instead of reviving in-table dead letters. } } }
       responses:
         "200": { description: Redriven count., content: { application/json: { schema: { type: object, required: [redriven], properties: { redriven: { type: integer } } } } } }
         "400": { $ref: "#/components/responses/BadRequest" }
@@ -219,6 +230,7 @@ paths:
         "404": { $ref: "#/components/responses/NotFound" }
         "409": { $ref: "#/components/responses/Conflict" }
         "413": { $ref: "#/components/responses/TooLarge" }
+        "429": { $ref: "#/components/responses/QueueFull" }
     get:
       operationId: atc-queue.messages.list
       summary: Browse messages by state, oldest first (read)
@@ -262,6 +274,57 @@ paths:
         "403": { $ref: "#/components/responses/Forbidden" }
         "404": { $ref: "#/components/responses/NotFound" }
         "409": { $ref: "#/components/responses/Conflict" }
+        "413": { $ref: "#/components/responses/TooLarge" }
+        "429": { $ref: "#/components/responses/QueueFull" }
+
+  /v1/queues/{name}/messages/ack:
+    parameters: [{ $ref: "#/components/parameters/NameParam" }]
+    post:
+      operationId: atc-queue.messages.ackMany
+      summary: Acknowledge up to 100 leased messages in one call (write)
+      description: >-
+        Each receipt is acked on its own: `ok: true`, or `ok: false` with `code` `LEASE_LOST` (token not current) or
+        `MESSAGE_NOT_FOUND`. More than 100 receipts is `413 BATCH_TOO_LARGE`. Not replayed by `Idempotency-Key` (like ack).
+      tags: [messages]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object, additionalProperties: false, required: [receipts], properties: { receipts: { $ref: "#/components/schemas/Receipts" } } }
+      responses:
+        "200":
+          description: One result per receipt, in order.
+          content:
+            application/json:
+              schema: { type: object, required: [results], properties: { results: { type: array, items: { $ref: "#/components/schemas/ReceiptResult" } } } }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "413": { $ref: "#/components/responses/TooLarge" }
+
+  /v1/queues/{name}/messages/nack:
+    parameters: [{ $ref: "#/components/parameters/NameParam" }]
+    post:
+      operationId: atc-queue.messages.nackMany
+      summary: Give up to 100 leased messages back in one call (write)
+      description: "`delaySec`, `error` and `dead` apply to every receipt; each result carries its own `outcome` (`retry` or `dead`) or failure `code`. More than 100 receipts is `413 BATCH_TOO_LARGE`."
+      tags: [messages]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object, additionalProperties: false, required: [receipts], properties: { receipts: { $ref: "#/components/schemas/Receipts" }, delaySec: { type: integer, minimum: 0, maximum: 1209600 }, error: { type: string, maxLength: 1000 }, dead: { type: boolean } } }
+      responses:
+        "200":
+          description: One result per receipt, in order.
+          content:
+            application/json:
+              schema: { type: object, required: [results], properties: { results: { type: array, items: { $ref: "#/components/schemas/ReceiptResult" } } } }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
         "413": { $ref: "#/components/responses/TooLarge" }
 
   /v1/queues/{name}/pull:
@@ -418,8 +481,9 @@ components:
     Unauthorized: { description: Missing or invalid API key., headers: { www-authenticate: { schema: { type: string, const: Bearer } } }, content: { application/json: { schema: { $ref: "#/components/schemas/ErrorEnvelope" } } } }
     Forbidden: { description: "`FORBIDDEN`: role or queue scope.", content: { application/json: { schema: { $ref: "#/components/schemas/ErrorEnvelope" } } } }
     NotFound: { description: "`QUEUE_NOT_FOUND` or `MESSAGE_NOT_FOUND`.", content: { application/json: { schema: { $ref: "#/components/schemas/ErrorEnvelope" } } } }
-    Conflict: { description: "`LEASE_LOST`, `QUEUE_FULL`, `QUEUE_NOT_EMPTY`, `INVALID_STATE`, `LIMIT_EXCEEDED`.", content: { application/json: { schema: { $ref: "#/components/schemas/ErrorEnvelope" } } } }
-    TooLarge: { description: "`MESSAGE_TOO_LARGE`.", content: { application/json: { schema: { $ref: "#/components/schemas/ErrorEnvelope" } } } }
+    Conflict: { description: "`LEASE_LOST`, `QUEUE_NOT_EMPTY`, `INVALID_STATE`, `LIMIT_EXCEEDED`.", content: { application/json: { schema: { $ref: "#/components/schemas/ErrorEnvelope" } } } }
+    TooLarge: { description: "`MESSAGE_TOO_LARGE` or `BATCH_TOO_LARGE`.", content: { application/json: { schema: { $ref: "#/components/schemas/ErrorEnvelope" } } } }
+    QueueFull: { description: "`QUEUE_FULL`: the queue's `maxDepth` or the server's `MAX_QUEUE_DEPTH` would be exceeded (`details.depth`, `details.limit`); back off and retry.", content: { application/json: { schema: { $ref: "#/components/schemas/ErrorEnvelope" } } } }
     QueueSet: { description: Created (201) or updated (200)., content: { application/json: { schema: { type: object, required: [created, queue], properties: { created: { type: boolean }, queue: { $ref: "#/components/schemas/Queue" } } } } } }
     Enqueued: { description: The message., content: { application/json: { schema: { type: object, required: [message, deduplicated], properties: { message: { $ref: "#/components/schemas/Message" }, deduplicated: { type: boolean } } } } } }
   schemas:
@@ -436,9 +500,9 @@ components:
               description: >-
                 Stable machine-readable error code: `VALIDATION_FAILED`, `INVALID_ARGUMENT`, `PUSH_DISABLED`,
                 `INVALID_PUSH_URL` (400); `UNAUTHORIZED` (401); `FORBIDDEN` (403); `QUEUE_NOT_FOUND`,
-                `MESSAGE_NOT_FOUND`, `NOT_FOUND` (unknown route, 404); `LEASE_LOST`, `QUEUE_FULL`, `QUEUE_NOT_EMPTY`,
+                `MESSAGE_NOT_FOUND`, `NOT_FOUND` (unknown route, 404); `LEASE_LOST`, `QUEUE_NOT_EMPTY`,
                 `INVALID_STATE`, `LIMIT_EXCEEDED` (the queue count), `IDEMPOTENCY_MISMATCH`, `IDEMPOTENCY_IN_PROGRESS`
-                (409); `MESSAGE_TOO_LARGE`, `BATCH_TOO_LARGE` (413); `RATE_LIMITED` (429).
+                (409); `MESSAGE_TOO_LARGE`, `BATCH_TOO_LARGE` (413); `QUEUE_FULL` (since 1.38; was 409), `RATE_LIMITED` (429).
             message: { type: string }
             details: {}
     MessageId: { type: string, pattern: "^msg_[0-9a-z]{6,12}[0-9a-f]{16}$" }
@@ -453,6 +517,9 @@ components:
         backoffBaseSec: { type: integer, minimum: 0, maximum: 86400 }
         backoffMaxSec: { type: integer, minimum: 0, maximum: 604800 }
         paused: { type: boolean, description: Pulls return nothing and nothing is pushed while paused; enqueue still works. }
+        defaultTtlSec: { type: integer, minimum: 0, maximum: 31536000, description: "TTL for messages enqueued without `ttlSec`; 0 (default) = they never expire. An expired ready message is removed by the sweep (counter `ttl_expired`), or moved to the dead-letter queue with reason `expired`." }
+        deadLetterQueue: { type: [string, "null"], pattern: "^[a-z][a-z0-9._-]{0,63}$", description: "Another existing queue that receives this queue's dead messages (same id, attempts reset, `meta.origin` set, dedupe key and TTL dropped). null = dead messages stay here as state `dead`. When the dead-letter queue is full or gone, the message stays `dead` in place." }
+        maxDepth: { type: integer, minimum: 0, maximum: 100000000, description: "Messages (any state) this queue may hold; enqueue beyond it is `429 QUEUE_FULL`. 0 (default) = only MAX_QUEUE_DEPTH applies." }
         push:
           description: >-
             Push delivery: every due message is POSTed to `url` as `{ id, queue, attempt, priority, enqueuedAt, body }` with
@@ -467,6 +534,16 @@ components:
                 url: { type: string, minLength: 8, maxLength: 2048, description: "https (http only with PUSH_ALLOW_HTTP); public hosts only unless PUSH_ALLOW_PRIVATE." }
                 secret: { type: string, minLength: 32, maxLength: 256, writeOnly: true, description: Signing secret; stored encrypted, never returned. }
                 concurrency: { type: integer, minimum: 1, maximum: 32, default: 1 }
+                retry:
+                  type: [object, "null"]
+                  additionalProperties: false
+                  required: [maxAttempts]
+                  description: "Retry policy of the push path alone, separate from the queue's `maxAttempts`/backoff (which keep ruling pulls): `maxAttempts` deliveries, retry n after `min(backoffBaseSec × 2^(n-1), backoffCapSec)` seconds. Omit to keep, null to clear."
+                  properties:
+                    maxAttempts: { type: integer, minimum: 1, maximum: 100 }
+                    backoffBaseSec: { type: integer, minimum: 0, maximum: 86400, default: 5 }
+                    backoffCapSec: { type: integer, minimum: 0, maximum: 604800, default: 900 }
+                timeoutMs: { type: [integer, "null"], minimum: 500, maximum: 120000, description: "Per-delivery timeout for this queue; null = PUSH_TIMEOUT_MS. At most PUSH_MAX_TIMEOUT_MS (400 INVALID_ARGUMENT above it)." }
     Queue:
       type: object
       properties:
@@ -477,12 +554,17 @@ components:
         backoffBaseSec: { type: integer }
         backoffMaxSec: { type: integer }
         paused: { type: boolean }
+        defaultTtlSec: { type: integer }
+        deadLetterQueue: { type: [string, "null"] }
+        maxDepth: { type: integer }
         push:
           type: ["object", "null"]
           description: Push settings without the secret; null in pull mode.
           properties:
             url: { type: string }
             concurrency: { type: integer }
+            retry: { type: [object, "null"], properties: { maxAttempts: { type: integer }, backoffBaseSec: { type: integer }, backoffCapSec: { type: integer } } }
+            timeoutMs: { type: [integer, "null"] }
         createdBy: { type: string }
         createdAt: { type: string, format: date-time }
         updatedAt: { type: string, format: date-time }
@@ -506,6 +588,21 @@ components:
         delaySec: { type: integer, minimum: 0, maximum: 1209600 }
         priority: { type: integer, minimum: -100, maximum: 100, description: Higher first; default 0. }
         dedupeKey: { type: string, minLength: 1, maxLength: 200, description: "While a message with this key is in the queue, enqueuing it again returns that message." }
+        ttlSec: { type: integer, minimum: 0, maximum: 31536000, description: "Seconds until the message expires; 0 = never; omitted = the queue's `defaultTtlSec`. Must be greater than `delaySec` (400 INVALID_ARGUMENT)." }
+    Receipts:
+      type: array
+      minItems: 1
+      maxItems: 1000
+      description: Up to 100 (id, leaseToken) pairs; more is 413 BATCH_TOO_LARGE.
+      items: { type: object, additionalProperties: false, required: [id, leaseToken], properties: { id: { $ref: "#/components/schemas/MessageId" }, leaseToken: { $ref: "#/components/schemas/LeaseToken" } } }
+    ReceiptResult:
+      type: object
+      required: [id, ok]
+      properties:
+        id: { $ref: "#/components/schemas/MessageId" }
+        ok: { type: boolean }
+        code: { type: string, enum: [LEASE_LOST, MESSAGE_NOT_FOUND], description: Why this receipt failed; absent when ok. }
+        outcome: { type: string, enum: [retry, dead], description: Nack only; absent when the receipt failed. }
     Message:
       type: object
       properties:
@@ -522,6 +619,13 @@ components:
         enqueuedBy: { type: string }
         enqueuedAt: { type: string, format: date-time }
         deadAt: { type: [string, "null"], format: date-time }
+        expiresAt: { type: [string, "null"], format: date-time, description: When the TTL runs out; null = never. }
+        meta:
+          type: [object, "null"]
+          description: "Set for messages that passed through a dead-letter queue: `origin` while in the dead-letter queue, `redrivenFrom` after coming back."
+          properties:
+            origin: { type: object, properties: { queue: { type: string }, attempts: { type: integer }, lastError: { type: [string, "null"] }, reason: { type: string, enum: [attempts, nack, expired, lease] }, at: { type: string, format: date-time } } }
+            redrivenFrom: { type: string }
     LeasedMessage:
       allOf:
         - $ref: "#/components/schemas/Message"

@@ -71,7 +71,7 @@ export class QueueApi {
     Idempotency.register(app, { raw: this.db.raw });
     registerProbes(app, () => this.db.ping(), { cacheMs: QueueApi.READY_CACHE_MS });
     registerOpenApi(app, new URL('../../openapi.yaml', import.meta.url));
-    registerInfo(app, { service: 'atc-queue', version: this.version, capabilities: ['leases', 'delays', 'priorities', 'dedupe', 'dead-letters', 'long-poll', 'queue-scoped-keys', ...(this.pusher ? ['push'] : [])], schemaVersion: this.db.schemaVersion });
+    registerInfo(app, { service: 'atc-queue', version: this.version, capabilities: ['leases', 'delays', 'priorities', 'dedupe', 'dead-letters', 'long-poll', 'queue-scoped-keys', 'ttl', 'batch-ack', 'dead-letter-queues', 'max-depth', ...(this.pusher ? ['push', 'push-retry'] : [])], schemaVersion: this.db.schemaVersion });
     await app.register((api) => this.#registerV1(api), { prefix: '/v1' });
     await app.register((ops) => this.#registerMetrics(ops));
     return app;
@@ -131,10 +131,10 @@ export class QueueApi {
 
     api.post('/queues/:name/purge', { config: { idempotent: true, audit: AuditClient.route('atc-queue.queue.purge', target, (r, b) => ({ state: /** @type {any} */ (r.body).state, removed: b.removed })) }, ...admin, schema: { params: Schemas.queueParams, body: Schemas.purge } }, async (request) => ({ removed: s.purge(q(request), /** @type {any} */ (request.body).state) }));
 
-    api.post('/queues/:name/redrive', { config: { idempotent: true, audit: AuditClient.route('atc-queue.message.redrive', target, (_r, b) => ({ redriven: b.redriven })) }, ...admin, schema: { params: Schemas.queueParams, body: Schemas.redrive } }, async (request) => {
-      const b = /** @type {{ ids?: string[], all?: true }} */ (request.body ?? {});
+    api.post('/queues/:name/redrive', { config: { idempotent: true, audit: AuditClient.route('atc-queue.message.redrive', target, (r, b) => ({ redriven: b.redriven, ...(/** @type {any} */ (r.body)?.back ? { back: true } : {}) })) }, ...admin, schema: { params: Schemas.queueParams, body: Schemas.redrive } }, async (request) => {
+      const b = /** @type {{ ids?: string[], all?: true, back?: boolean }} */ (request.body ?? {});
       if (!b.ids && !b.all) throw new QueueError('INVALID_ARGUMENT', 'name the messages in ids, or pass all: true');
-      return { redriven: s.redrive(q(request), b.all ? null : /** @type {string[]} */ (b.ids)) };
+      return { redriven: s.redrive(q(request), b.all ? null : /** @type {string[]} */ (b.ids), { back: b.back === true }) };
     });
 
     // ---- data plane
@@ -157,6 +157,20 @@ export class QueueApi {
       const got = await s.pull(q(request), /** @type {any} */ (request.body ?? {}), controller.signal);
       this.counters.pulled += got.length;
       return { messages: got.map((m) => Views.message(m, now(), { token: true })) };
+    });
+
+    // Batch lease operations: one call for up to QueueService.MAX_RECEIPTS receipts, each with its own result.
+    api.post('/queues/:name/messages/ack', { ...write, schema: { params: Schemas.queueParams, body: Schemas.ackMany } }, async (request) => {
+      const results = s.ackMany(q(request), /** @type {any} */ (request.body).receipts);
+      this.counters.acked += results.filter((r) => r.ok).length;
+      return { results };
+    });
+
+    api.post('/queues/:name/messages/nack', { ...write, schema: { params: Schemas.queueParams, body: Schemas.nackMany } }, async (request) => {
+      const b = /** @type {any} */ (request.body);
+      const results = s.nackMany(q(request), b.receipts, { delaySec: b.delaySec, error: b.error, dead: b.dead });
+      this.counters.nacked += results.filter((r) => r.ok).length;
+      return { results };
     });
 
     api.post('/queues/:name/messages/:id/ack', { ...write, schema: { params: Schemas.messageParams, body: Schemas.ack } }, async (request, reply) => {
@@ -216,6 +230,12 @@ export class QueueApi {
         '# HELP queue_messages Messages by queue and state.',
         '# TYPE queue_messages gauge',
         ...st.items.flatMap((i) => ['ready', 'delayed', 'leased', 'dead'].map((k) => `queue_messages{queue="${label(i.queue.name)}",state="${k}"} ${i[/** @type {'ready'} */ (k)]}`)),
+        '# HELP queue_depth Messages in the queue, every state (what maxDepth and MAX_QUEUE_DEPTH count).',
+        '# TYPE queue_depth gauge',
+        ...st.items.map((i) => `queue_depth{queue="${label(i.queue.name)}"} ${i.ready + i.delayed + i.leased + i.dead}`),
+        '# HELP queue_expired_total Messages removed or dead-lettered because their TTL passed (persisted).',
+        '# TYPE queue_expired_total counter',
+        ...st.items.map((i) => `queue_expired_total{queue="${label(i.queue.name)}"} ${/** @type {Record<string, number>} */ (i.counters).ttl_expired ?? 0}`),
         '# HELP queue_oldest_ready_seconds Age of the oldest message waiting to be pulled.',
         '# TYPE queue_oldest_ready_seconds gauge',
         ...st.items.filter((i) => i.oldestReadyMs !== null).map((i) => `queue_oldest_ready_seconds{queue="${label(i.queue.name)}"} ${Math.floor(i.oldestReadyMs / 1000)}`),
@@ -224,7 +244,7 @@ export class QueueApi {
         ...st.items.flatMap((i) => Object.entries(/** @type {Record<string, number>} */ (i.counters)).map(([k, v]) => `queue_events_total{queue="${label(i.queue.name)}",event="${label(k)}"} ${v}`)),
         ...AuditMetrics.lines(this.audit),
         ...(this.publisher?.metricLines() ?? []),
-        ...(this.pusher ? ['# HELP queue_push_deliveries_total Push deliveries since start, by result.', '# TYPE queue_push_deliveries_total counter', `queue_push_deliveries_total{result="ok"} ${this.pusher.counters.delivered}`, `queue_push_deliveries_total{result="failed"} ${this.pusher.counters.failed}`] : []),
+        ...(this.pusher ? ['# HELP queue_push_deliveries_total Push deliveries since start, by result.', '# TYPE queue_push_deliveries_total counter', `queue_push_deliveries_total{result="ok"} ${this.pusher.counters.delivered}`, `queue_push_deliveries_total{result="failed"} ${this.pusher.counters.failed}`, ...this.pusher.duration.lines(), ...this.pusher.lag.lines()] : []),
         '# HELP queue_process_uptime_seconds Process uptime.',
         '# TYPE queue_process_uptime_seconds gauge',
         `queue_process_uptime_seconds ${process.uptime().toFixed(0)}`,

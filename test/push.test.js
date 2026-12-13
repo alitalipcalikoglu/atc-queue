@@ -78,7 +78,7 @@ test('push: due messages are POSTed signed, 2xx acks, pulls are refused, secret 
   const { app, pusher, store } = await system();
   const put = await app.inject({ method: 'PUT', url: '/v1/queues/jobs', headers: bearer(ADMIN_KEY), payload: { push: { url: receiver.url, secret: SECRET, concurrency: 2 } } });
   assert.equal(put.statusCode, 201, put.body);
-  assert.deepEqual(put.json().queue.push, { url: receiver.url, concurrency: 2 });
+  assert.deepEqual(put.json().queue.push, { url: receiver.url, concurrency: 2, retry: null, timeoutMs: null });
   assert.ok(!put.body.includes(SECRET));
   assert.ok(store.queue('jobs')?.push_secret?.startsWith('v1.'), 'sealed at rest');
   pusher.start();

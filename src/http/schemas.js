@@ -14,12 +14,19 @@ export class Schemas {
       backoffBaseSec: { type: 'integer', minimum: 0, maximum: 86_400 },
       backoffMaxSec: { type: 'integer', minimum: 0, maximum: 604_800 },
       paused: { type: 'boolean' },
+      defaultTtlSec: { type: 'integer', minimum: 0, maximum: 31_536_000 },
+      deadLetterQueue: { type: ['string', 'null'], pattern: '^[a-z][a-z0-9._-]{0,63}$' },
+      maxDepth: { type: 'integer', minimum: 0, maximum: 100_000_000 },
       push: {
         anyOf: [
           { type: 'null' },
           {
             type: 'object', additionalProperties: false, required: ['url'],
-            properties: { url: { type: 'string', minLength: 8, maxLength: 2_048 }, secret: { type: 'string', minLength: 32, maxLength: 256 }, concurrency: { type: 'integer', minimum: 1, maximum: 32 } },
+            properties: {
+              url: { type: 'string', minLength: 8, maxLength: 2_048 }, secret: { type: 'string', minLength: 32, maxLength: 256 }, concurrency: { type: 'integer', minimum: 1, maximum: 32 },
+              retry: { type: ['object', 'null'], additionalProperties: false, required: ['maxAttempts'], properties: { maxAttempts: { type: 'integer', minimum: 1, maximum: 100 }, backoffBaseSec: { type: 'integer', minimum: 0, maximum: 86_400 }, backoffCapSec: { type: 'integer', minimum: 0, maximum: 604_800 } } },
+              timeoutMs: { type: ['integer', 'null'], minimum: 500, maximum: 120_000 },
+            },
           },
         ],
       },
@@ -27,7 +34,7 @@ export class Schemas {
   };
   static message = {
     type: 'object', additionalProperties: false, required: ['body'],
-    properties: { body: {}, delaySec: Schemas.sec(1_209_600), priority: { type: 'integer', minimum: -100, maximum: 100 }, dedupeKey: { type: 'string', minLength: 1, maxLength: 200 } },
+    properties: { body: {}, delaySec: Schemas.sec(1_209_600), priority: { type: 'integer', minimum: -100, maximum: 100 }, dedupeKey: { type: 'string', minLength: 1, maxLength: 200 }, ttlSec: { type: 'integer', minimum: 0, maximum: 31_536_000 } },
   };
   static batch = { type: 'object', additionalProperties: false, required: ['messages'], properties: { messages: { type: 'array', minItems: 1, maxItems: 1_000, items: Schemas.message } } };
   static pull = { type: 'object', additionalProperties: false, properties: { max: { type: 'integer', minimum: 1, maximum: 1_000 }, visibilitySec: { type: 'integer', minimum: 1, maximum: 43_200 }, waitSec: Schemas.sec(25) } };
@@ -48,7 +55,11 @@ export class Schemas {
   static ack = { type: 'object', additionalProperties: false, required: ['leaseToken'], properties: { leaseToken: Schemas.token } };
   static nack = { type: 'object', additionalProperties: false, required: ['leaseToken'], properties: { leaseToken: Schemas.token, delaySec: Schemas.sec(1_209_600), error: { type: 'string', maxLength: 1_000 }, dead: { type: 'boolean' } } };
   static extend = { type: 'object', additionalProperties: false, required: ['leaseToken', 'visibilitySec'], properties: { leaseToken: Schemas.token, visibilitySec: { type: 'integer', minimum: 1, maximum: 43_200 } } };
-  static redrive = { type: 'object', additionalProperties: false, properties: { ids: { type: 'array', minItems: 1, maxItems: 1_000, items: Schemas.id }, all: { const: true } } };
+  static redrive = { type: 'object', additionalProperties: false, properties: { ids: { type: 'array', minItems: 1, maxItems: 1_000, items: Schemas.id }, all: { const: true }, back: { type: 'boolean' } } };
+  // Receipts keep the absolute cap only: over QueueService.MAX_RECEIPTS the service answers 413 BATCH_TOO_LARGE.
+  static receipts = { type: 'array', minItems: 1, maxItems: 1_000, items: { type: 'object', additionalProperties: false, required: ['id', 'leaseToken'], properties: { id: Schemas.id, leaseToken: Schemas.token } } };
+  static ackMany = { type: 'object', additionalProperties: false, required: ['receipts'], properties: { receipts: Schemas.receipts } };
+  static nackMany = { type: 'object', additionalProperties: false, required: ['receipts'], properties: { receipts: Schemas.receipts, delaySec: Schemas.sec(1_209_600), error: { type: 'string', maxLength: 1_000 }, dead: { type: 'boolean' } } };
   static purge = { type: 'object', additionalProperties: false, required: ['state'], properties: { state: { type: 'string', enum: ['ready', 'dead', 'all'] } } };
 
   static queueParams = { type: 'object', properties: { name: Schemas.name }, required: ['name'] };

@@ -31,6 +31,28 @@ curl -X PUT "$QUEUE/v1/queues/thumbnails" -H "Authorization: Bearer $ADMIN" -H '
 
 The secret is stored encrypted and never returned. To change the URL or concurrency later, send `push` without `secret` and the old one is kept; send a new `secret` to rotate it.
 
+## A retry policy and timeout of the push path (1.38)
+
+The queue's `maxAttempts` and backoff rule pulls. A push queue may give its deliveries their own
+rules, so a flapping HTTP receiver is not retried like a worker that crashed:
+
+```bash
+curl -X PUT "$QUEUE/v1/queues/thumbnails" -H "Authorization: Bearer $ADMIN" -H 'content-type: application/json' -d '{
+  "push": { "url": "https://workers.example.com/hooks/thumbnails", "retry": { "maxAttempts": 3, "backoffBaseSec": 2, "backoffCapSec": 30 }, "timeoutMs": 20000 }
+}'
+```
+
+- `retry`: `maxAttempts` deliveries in all; retry n waits `min(backoffBaseSec × 2^(n-1), backoffCapSec)`
+  seconds (defaults 5 s and 900 s). Omit to keep, `null` to go back to the queue's pull settings. A
+  message that uses up these attempts is dead-lettered like any other.
+- `timeoutMs`: per delivery, instead of `PUSH_TIMEOUT_MS`, at most `PUSH_MAX_TIMEOUT_MS` (defaults to
+  `PUSH_TIMEOUT_MS`; raise it in the environment first, `400 INVALID_ARGUMENT` above it). The lease
+  of a pushed message always outlives the timeout by 5 s.
+
+`/metrics` shows how the receiver behaves: `queue_push_duration_seconds{queue}` (request to answer or
+failure) and `queue_push_lag_seconds{queue}` (a message becoming due to its push starting), both
+histograms per queue, process-local.
+
 ## What your endpoint receives
 
 ```
@@ -87,3 +109,4 @@ While a queue is in push mode, `POST /v1/queues/thumbnails/pull` answers `409 IN
 - `paused: true` stops pushing as it stops pulls; messages wait.
 - `concurrency` is per queue and per queue process; the receiver must cope with that many parallel requests.
 - Order is priority, then oldest, but with `concurrency` above 1 deliveries overlap.
+- `push.retry` applies to the push path only; switching back to pull (`push: null`) clears it and the queue's `maxAttempts` rules again.

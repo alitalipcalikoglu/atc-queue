@@ -17,7 +17,7 @@ addresses refused regardless. Nothing else.
 SQLite at `DB_PATH` (`./data/queue.db`; Docker `/data/queue.db`), WAL. Tables: `queues`, `messages`
 (indexes for due order, lease expiry and the per-queue unique `dedupe_key`), `counters` (lifetime
 events per queue). Acked messages are deleted; dead letters expire after `DEAD_RETENTION_DAYS`.
-2 migrations by `user_version` (v1 base schema, v2 push delivery columns on `queues`), snapshot before upgrading, no down migrations.
+3 migrations by `user_version` (v1 base schema, v2 push delivery columns on `queues`, v3 TTL/dead-letter-queue/depth/push-policy columns on `queues` and `expires_at`/`meta` on `messages` with the partial `messages_expires` index), snapshot before upgrading, no down migrations.
 
 ## Health / readiness
 `/health` no I/O. `/ready` database ping cached 10 s; a failure answers `503 { status: 'unavailable', error: 'a dependency is not ready' }` and logs the cause (never returned: the route needs no credentials).
@@ -28,7 +28,7 @@ delivery in flight settles, the event publisher closes, `audit.drain({ timeoutMs
 keeps delivering the buffered audit events with backoff until the buffer is empty or the budget is
 spent, `audit.close()` makes one last request per pending batch (what still fails is lost and logged
 once), the database closes, exit 0. The force-exit budget is derived, not fixed: `Config.forceExitMs`
-= `PUSH_TIMEOUT_MS` (0 when push is off) + `AUDIT_DRAIN_MS` + 5 000 margin = 20 000 ms by default. PM2's
+= `PUSH_MAX_TIMEOUT_MS` (the ceiling of a queue's own `push.timeoutMs`, default `PUSH_TIMEOUT_MS`; 0 when push is off) + `AUDIT_DRAIN_MS` + 5 000 margin = 20 000 ms by default. PM2's
 `kill_timeout` is 205 000 ms: it cannot read `.env`, so it covers the largest values validation allows
 (120 000 + 60 000 + 5 000 + 20 000 headroom); `test/shutdown.test.js` checks both. An unhandled
 rejection runs the same steps and exits 1. Leased messages stay leased and are reclaimed after their

@@ -13,6 +13,9 @@ test('shutdown: forceExitMs is derived from the longest in-flight operation and 
   assert.equal(c.forceExitMs, 20_000, 'the default budget the ecosystem comment and READINESS state');
   assert.equal(Config.fromEnv(testEnv()).forceExitMs, 10_000, 'push off: audit drain and margin only');
   assert.equal(Config.fromEnv(testEnv({ ...push, PUSH_TIMEOUT_MS: '120000', AUDIT_DRAIN_MS: '60000' })).forceExitMs, 185_000, 'the largest values validation allows');
+  assert.equal(Config.fromEnv(testEnv({ ...push, PUSH_MAX_TIMEOUT_MS: '60000' })).forceExitMs, 70_000, 'a raised per-queue ceiling grows the budget; PUSH_TIMEOUT_MS alone does not shrink it');
+  assert.equal(Config.fromEnv(testEnv({ ...push, PUSH_TIMEOUT_MS: '30000' })).push?.maxTimeoutMs, 30_000, 'the ceiling defaults to the server timeout');
+  assert.throws(() => Config.fromEnv(testEnv({ ...push, PUSH_TIMEOUT_MS: '30000', PUSH_MAX_TIMEOUT_MS: '20000' })), /PUSH_MAX_TIMEOUT_MS must be >= PUSH_TIMEOUT_MS/);
   assert.ok(ecosystem.kill_timeout > 185_000, 'kill_timeout covers the worst case, PM2 cannot read .env');
   assert.ok(ecosystem.kill_timeout > c.forceExitMs, `kill_timeout ${ecosystem.kill_timeout} must exceed forceExitMs ${c.forceExitMs}`);
   assert.equal(ecosystem.wait_ready, true);

@@ -24,6 +24,7 @@ export class Application {
     const p = config.push;
     const push = p ? { guard: new PushGuard({ allowHttp: p.allowHttp, allowPrivate: p.allowPrivate, allowedHosts: p.allowedHosts }), box: new SecretBox(p.secretsKey) } : null;
     this.service = new QueueService({ db: this.db, store: this.store, limits: config.limits, publisher: this.publisher, push });
+    if (p) this.service.pushMaxTimeoutMs = p.maxTimeoutMs;
     this.pusher = p && push ? new Pusher({ service: this.service, guard: push.guard, box: push.box, options: { timeoutMs: p.timeoutMs, intervalMs: p.intervalMs }, log: /** @type {any} */ (console) }) : null;
     /** @type {import('fastify').FastifyInstance|null} */
     this.app = null;

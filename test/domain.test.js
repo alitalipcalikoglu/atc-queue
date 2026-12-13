@@ -83,12 +83,12 @@ test('expired leases are redelivered with backoff, then dead-lettered; old consu
   const [{ message }] = service.enqueue('jobs', [{ body: 1 }], 'app');
   const [first] = await service.pull('jobs', {});
   clock.advance(6_000);
-  assert.deepEqual(service.maintain(), { retried: 1, buried: 0, expired: 0 });
+  assert.deepEqual(service.maintain(), { retried: 1, buried: 0, ttlExpired: 0, expired: 0 });
   assert.throws(() => service.ack('jobs', first.id, /** @type {string} */ (first.lease_token)), fails('LEASE_LOST'), 'consumer that lost its lease cannot ack');
   const [second] = await service.pull('jobs', {});
   assert.equal(second.attempts, 2);
   clock.advance(6_000);
-  assert.deepEqual(service.maintain(), { retried: 0, buried: 1, expired: 0 });
+  assert.deepEqual(service.maintain(), { retried: 0, buried: 1, ttlExpired: 0, expired: 0 });
   assert.equal(store.get('jobs', message.id)?.state, 'dead');
   assert.equal(service.redrive('jobs', null), 1, 'redrive all');
 });

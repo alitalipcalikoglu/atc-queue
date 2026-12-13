@@ -5,6 +5,10 @@ import { QueueStore } from '../store/queue-store.js';
 
 /** @typedef {import('../types.js').QueueRow} QueueRow */
 /** @typedef {import('../types.js').MessageRow} MessageRow */
+/** @typedef {import('../types.js').PushRetry} PushRetry */
+/** @typedef {import('../types.js').MessageOrigin} MessageOrigin */
+
+/** The retry rules a nack or an expired lease follows. @typedef {{ maxAttempts: number, backoffBaseSec: number, backoffMaxSec: number }} RetryRules */
 
 /**
  * Queue semantics: at-least-once delivery with visibility leases. A pulled message is invisible
@@ -16,6 +20,8 @@ export class QueueService {
   static NAME = /^[a-z][a-z0-9._-]{0,63}$/;
   static DEFAULTS = { visibilitySec: 30, maxAttempts: 5, backoffBaseSec: 5, backoffMaxSec: 900 };
   static POLL_MS = 200;
+  /** Receipts per batch ack or nack. */
+  static MAX_RECEIPTS = 100;
 
   /**
    * @param {object} deps
@@ -41,6 +47,10 @@ export class QueueService {
     this.wake = new EventEmitter().setMaxListeners(0);
     /** Emits `queue` with the queue name after every enqueue (push delivery listens). */
     this.enqueued = new EventEmitter();
+    /** Messages moved into a dead-letter queue since the last maintenance run, per origin queue (for `ops.queue.dead_letter`). @type {Map<string, number>} */
+    this.dlqMoved = new Map();
+    /** Largest `push.timeoutMs` a queue may set; set by the composition root from `PUSH_MAX_TIMEOUT_MS`. */
+    this.pushMaxTimeoutMs = 120_000;
   }
 
   /** @param {string} name @returns {QueueRow} */
@@ -53,7 +63,7 @@ export class QueueService {
   /**
    * Create or update a queue's settings; omitted fields keep their value (or the default).
    * @param {string} name
-   * @param {{ description?: string, visibilitySec?: number, maxAttempts?: number, backoffBaseSec?: number, backoffMaxSec?: number, paused?: boolean, push?: { url: string, secret?: string, concurrency?: number }|null }} input
+   * @param {{ description?: string, visibilitySec?: number, maxAttempts?: number, backoffBaseSec?: number, backoffMaxSec?: number, paused?: boolean, defaultTtlSec?: number, deadLetterQueue?: string|null, maxDepth?: number, push?: { url: string, secret?: string, concurrency?: number, retry?: Partial<PushRetry>|null, timeoutMs?: number|null }|null }} input
    * @param {string} actor
    * @returns {{ queue: QueueRow, created: boolean }}
    */
@@ -73,9 +83,18 @@ export class QueueService {
         backoff_max_sec: input.backoffMaxSec ?? cur?.backoff_max_sec ?? d.backoffMaxSec,
         paused: input.paused === undefined ? (cur?.paused ?? 0) : input.paused ? 1 : 0,
         created_by: cur?.created_by ?? actor, created_at: cur?.created_at ?? now, updated_at: now,
+        default_ttl_sec: input.defaultTtlSec ?? cur?.default_ttl_sec ?? 0,
+        dead_letter_queue: input.deadLetterQueue === undefined ? (cur?.dead_letter_queue ?? null) : input.deadLetterQueue,
+        max_depth: input.maxDepth ?? cur?.max_depth ?? 0,
         ...this.#pushSettings(input.push, cur),
       };
       if (row.backoff_max_sec < row.backoff_base_sec) throw new QueueError('INVALID_ARGUMENT', 'backoffMaxSec must be >= backoffBaseSec');
+      if (row.dead_letter_queue !== null) {
+        if (row.dead_letter_queue === name) throw new QueueError('INVALID_ARGUMENT', 'deadLetterQueue must be another queue');
+        const dlq = this.store.queue(row.dead_letter_queue);
+        if (!dlq) throw new QueueError('INVALID_ARGUMENT', `deadLetterQueue "${row.dead_letter_queue}" does not exist; create it first`);
+        if (dlq.dead_letter_queue === name) throw new QueueError('INVALID_ARGUMENT', `"${dlq.name}" already dead-letters into "${name}"; two queues cannot be each other's dead-letter queue`);
+      }
       this.store.upsertQueue(row);
       return { queue: this.queue(name), created: !cur };
     });
@@ -83,11 +102,11 @@ export class QueueService {
 
   /**
    * Push columns for a queue: `undefined` keeps the current ones, `null` switches back to pull mode.
-   * @param {{ url: string, secret?: string, concurrency?: number }|null|undefined} push @param {QueueRow|undefined} cur
+   * @param {{ url: string, secret?: string, concurrency?: number, retry?: Partial<PushRetry>|null, timeoutMs?: number|null }|null|undefined} push @param {QueueRow|undefined} cur
    */
   #pushSettings(push, cur) {
-    if (push === undefined) return { push_url: cur?.push_url ?? null, push_secret: cur?.push_secret ?? null, push_concurrency: cur?.push_concurrency ?? 1 };
-    if (push === null) return { push_url: null, push_secret: null, push_concurrency: 1 };
+    if (push === undefined) return { push_url: cur?.push_url ?? null, push_secret: cur?.push_secret ?? null, push_concurrency: cur?.push_concurrency ?? 1, push_retry: cur?.push_retry ?? null, push_timeout_ms: cur?.push_timeout_ms ?? null };
+    if (push === null) return { push_url: null, push_secret: null, push_concurrency: 1, push_retry: null, push_timeout_ms: null };
     if (!this.push) throw new QueueError('PUSH_DISABLED', 'push delivery is off on this server (PUSH_SECRETS_KEY is not set)');
     try {
       this.push.guard.check(push.url);
@@ -96,7 +115,41 @@ export class QueueService {
     }
     const sealed = push.secret !== undefined ? this.push.box.seal(push.secret) : cur?.push_secret;
     if (!sealed) throw new QueueError('INVALID_ARGUMENT', 'push.secret is required when push is first configured');
-    return { push_url: push.url, push_secret: sealed, push_concurrency: push.concurrency ?? cur?.push_concurrency ?? 1 };
+    /** @type {string|null} */
+    let retry = cur?.push_retry ?? null;
+    if (push.retry === null) retry = null;
+    else if (push.retry !== undefined) {
+      const r = { backoffBaseSec: 5, backoffCapSec: 900, ...push.retry };
+      if (r.maxAttempts === undefined) throw new QueueError('INVALID_ARGUMENT', 'push.retry.maxAttempts is required');
+      if (r.backoffCapSec < r.backoffBaseSec) throw new QueueError('INVALID_ARGUMENT', 'push.retry.backoffCapSec must be >= push.retry.backoffBaseSec');
+      retry = JSON.stringify({ maxAttempts: r.maxAttempts, backoffBaseSec: r.backoffBaseSec, backoffCapSec: r.backoffCapSec });
+    }
+    /** @type {number|null} */
+    let timeoutMs = cur?.push_timeout_ms ?? null;
+    if (push.timeoutMs === null) timeoutMs = null;
+    else if (push.timeoutMs !== undefined) {
+      if (push.timeoutMs > this.pushMaxTimeoutMs) throw new QueueError('INVALID_ARGUMENT', `push.timeoutMs must be <= PUSH_MAX_TIMEOUT_MS (${this.pushMaxTimeoutMs})`);
+      timeoutMs = push.timeoutMs;
+    }
+    return { push_url: push.url, push_secret: sealed, push_concurrency: push.concurrency ?? cur?.push_concurrency ?? 1, push_retry: retry, push_timeout_ms: timeoutMs };
+  }
+
+  /**
+   * The retry rules for a message of this queue: a push queue's own `push.retry` when set, else the
+   * queue's pull settings.
+   * @param {QueueRow} q @returns {RetryRules}
+   */
+  static rules(q) {
+    if (q.push_url && q.push_retry) {
+      const r = /** @type {PushRetry} */ (JSON.parse(q.push_retry));
+      return { maxAttempts: r.maxAttempts, backoffBaseSec: r.backoffBaseSec, backoffMaxSec: r.backoffCapSec };
+    }
+    return { maxAttempts: Number(q.max_attempts), backoffBaseSec: Number(q.backoff_base_sec), backoffMaxSec: Number(q.backoff_max_sec) };
+  }
+
+  /** A push queue's per-delivery timeout: its own, else the server default. @param {QueueRow} q @param {number} serverTimeoutMs */
+  static pushTimeoutMs(q, serverTimeoutMs) {
+    return q.push_timeout_ms === null || q.push_timeout_ms === undefined ? serverTimeoutMs : Number(q.push_timeout_ms);
   }
 
   /** Refuses a queue that still holds messages unless `force`. @param {string} name @param {boolean} force */
@@ -105,13 +158,16 @@ export class QueueService {
       this.queue(name);
       const depth = this.store.depth(name);
       if (depth && !force) throw new QueueError('QUEUE_NOT_EMPTY', `queue "${name}" holds ${depth} messages; purge it or pass force=true`, { depth });
+      const users = this.store.dlqUsers(name);
+      if (users.length && !force) throw new QueueError('QUEUE_NOT_EMPTY', `queue "${name}" is the dead-letter queue of ${users.join(', ')}; pass force=true to detach them`, { users });
+      this.store.clearDlqRefs(name);
       this.store.deleteQueue(name);
     });
   }
 
   /**
    * @param {string} queue
-   * @param {{ body: unknown, delaySec?: number, priority?: number, dedupeKey?: string }[]} items
+   * @param {{ body: unknown, delaySec?: number, priority?: number, dedupeKey?: string, ttlSec?: number }[]} items
    * @param {string} actor
    * @returns {{ message: MessageRow, deduplicated: boolean }[]}
    */
@@ -124,11 +180,16 @@ export class QueueService {
       return { ...m, body };
     });
     const out = this.db.transaction(() => {
-      this.queue(queue);
-      if (this.store.depth(queue) + items.length > this.limits.maxQueueDepth) throw new QueueError('QUEUE_FULL', `queue "${queue}" would exceed MAX_QUEUE_DEPTH (${this.limits.maxQueueDepth})`);
+      const q = this.queue(queue);
+      const depth = this.store.depth(queue);
+      if (depth + items.length > this.limits.maxQueueDepth) throw new QueueError('QUEUE_FULL', `queue "${queue}" would exceed MAX_QUEUE_DEPTH (${this.limits.maxQueueDepth})`, { depth, limit: this.limits.maxQueueDepth });
+      if (q.max_depth > 0 && depth + items.length > q.max_depth) throw new QueueError('QUEUE_FULL', `queue "${queue}" would exceed its maxDepth (${q.max_depth})`, { depth, limit: Number(q.max_depth) });
       const now = this.now();
       return encoded.map((m) => {
-        const { row, deduplicated } = this.store.insert({ queue, body: m.body, priority: m.priority ?? 0, dedupeKey: m.dedupeKey ?? null, availableAt: now + (m.delaySec ?? 0) * 1000, by: actor }, now);
+        const delaySec = m.delaySec ?? 0;
+        const ttlSec = m.ttlSec ?? Number(q.default_ttl_sec);
+        if (ttlSec > 0 && ttlSec <= delaySec) throw new QueueError('INVALID_ARGUMENT', `ttlSec (${ttlSec}) must be greater than delaySec (${delaySec}); the message would expire before it is due`);
+        const { row, deduplicated } = this.store.insert({ queue, body: m.body, priority: m.priority ?? 0, dedupeKey: m.dedupeKey ?? null, availableAt: now + delaySec * 1000, expiresAt: ttlSec > 0 ? now + ttlSec * 1000 : null, by: actor }, now);
         return { message: row, deduplicated };
       });
     });
@@ -177,6 +238,54 @@ export class QueueService {
     this.store.bump(queue, 'acked', 1);
   }
 
+  /**
+   * Ack many leased messages in one call. Each receipt succeeds or fails on its own (`LEASE_LOST`,
+   * `MESSAGE_NOT_FOUND`); more than {@link MAX_RECEIPTS} is `413 BATCH_TOO_LARGE`.
+   * @param {string} queue
+   * @param {{ id: string, leaseToken: string }[]} receipts
+   * @returns {{ id: string, ok: boolean, code?: string }[]}
+   */
+  ackMany(queue, receipts) {
+    QueueService.#receipts(receipts);
+    this.queue(queue);
+    // Each ack is one fenced statement; no outer transaction, so one lost lease never holds up the others.
+    return receipts.map((r) => this.#one(r.id, () => this.ack(queue, r.id, r.leaseToken)));
+  }
+
+  /**
+   * Nack many leased messages with the same `delaySec`/`error`/`dead`; per-receipt outcomes.
+   * @param {string} queue
+   * @param {{ id: string, leaseToken: string }[]} receipts
+   * @param {{ delaySec?: number, error?: string, dead?: boolean }} o
+   * @returns {{ id: string, ok: boolean, code?: string, outcome?: 'retry'|'dead' }[]}
+   */
+  nackMany(queue, receipts, o) {
+    QueueService.#receipts(receipts);
+    this.queue(queue);
+    // nack() opens its own transaction per message (no nesting in Database.transaction).
+    return receipts.map((r) => this.#one(r.id, () => this.nack(queue, r.id, r.leaseToken, o)));
+  }
+
+  /** @param {unknown[]} receipts */
+  static #receipts(receipts) {
+    if (receipts.length > QueueService.MAX_RECEIPTS) throw new QueueError('BATCH_TOO_LARGE', `at most ${QueueService.MAX_RECEIPTS} receipts per request`);
+  }
+
+  /**
+   * One receipt's result: lease errors become a per-item code, anything else is a real failure.
+   * @template T @param {string} id @param {() => T} fn
+   * @returns {{ id: string, ok: boolean, code?: string, outcome?: T }}
+   */
+  #one(id, fn) {
+    try {
+      const outcome = fn();
+      return outcome === undefined ? { id, ok: true } : { id, ok: true, outcome };
+    } catch (err) {
+      if (err instanceof QueueError && (err.code === 'LEASE_LOST' || err.code === 'MESSAGE_NOT_FOUND')) return { id, ok: false, code: err.code };
+      throw err;
+    }
+  }
+
   /** @param {string} queue @param {string} id @param {string} token @param {number} visibilitySec */
   extend(queue, id, token, visibilitySec) {
     this.queue(queue);
@@ -199,15 +308,35 @@ export class QueueService {
       if (!m || m.state !== 'leased' || m.lease_token !== token) throw this.#lost(queue, id);
       const now = this.now();
       const err = error ? error.slice(0, 1000) : null;
-      if (dead || m.attempts >= q.max_attempts) {
+      const rules = QueueService.rules(q);
+      if (dead || m.attempts >= rules.maxAttempts) {
         this.store.bury(queue, id, token, now, err);
-        this.store.bump(queue, 'dead', 1);
+        this.#dead(q, /** @type {MessageRow} */ (this.store.get(queue, id)), dead ? 'nack' : 'attempts', now);
         return 'dead';
       }
-      this.store.retry(queue, id, token, now + (delaySec !== undefined ? delaySec * 1000 : QueueStore.backoffMs(m.attempts, q.backoff_base_sec, q.backoff_max_sec)), err);
+      this.store.retry(queue, id, token, now + (delaySec !== undefined ? delaySec * 1000 : QueueStore.backoffMs(m.attempts, rules.backoffBaseSec, rules.backoffMaxSec)), err);
       this.store.bump(queue, 'nacked', 1);
       return 'retry';
     });
+  }
+
+  /**
+   * A message that just died (state `dead` in its queue): counted, and moved into the queue's
+   * dead-letter queue when one is configured, exists and has room. Without one, or when the
+   * dead-letter queue is full or gone, it stays as `dead` in place, as before 1.38.
+   * @param {QueueRow} q @param {MessageRow} m @param {MessageOrigin['reason']} reason @param {number} now
+   */
+  #dead(q, m, reason, now) {
+    this.store.bump(q.name, 'dead', 1);
+    const target = q.dead_letter_queue ? this.store.queue(q.dead_letter_queue) : undefined;
+    if (!target) return false;
+    const depth = this.store.depth(target.name);
+    if (depth + 1 > this.limits.maxQueueDepth || (target.max_depth > 0 && depth + 1 > target.max_depth)) return false;
+    this.store.moveToDlq(m, target.name, { queue: q.name, attempts: Number(m.attempts), lastError: m.last_error, reason, at: new Date(now).toISOString() }, now);
+    this.dlqMoved.set(q.name, (this.dlqMoved.get(q.name) ?? 0) + 1);
+    this.wake.emit(target.name);
+    this.enqueued.emit('queue', target.name);
+    return true;
   }
 
   /** @param {string} queue @param {string} id */
@@ -232,10 +361,30 @@ export class QueueService {
     this.store.deleteMessage(queue, id);
   }
 
-  /** @param {string} queue @param {string[]|null} ids */
-  redrive(queue, ids) {
+  /**
+   * Dead letters of this queue back to ready (attempts reset). With `back`, this queue is a
+   * dead-letter queue and its ready messages that remember an origin go back to that origin queue
+   * instead; a message whose origin queue no longer exists stays.
+   * @param {string} queue @param {string[]|null} ids @param {{ back?: boolean }} [o]
+   */
+  redrive(queue, ids, { back = false } = {}) {
     this.queue(queue);
-    return this.db.transaction(() => this.store.redrive(queue, ids, this.now()));
+    const now = this.now();
+    if (!back) return this.db.transaction(() => this.store.redrive(queue, ids, now));
+    return this.db.transaction(() => {
+      const wanted = ids === null ? null : new Set(ids);
+      let n = 0;
+      /** @type {Set<string>} */
+      const woken = new Set();
+      for (const m of this.store.originCandidates(queue)) {
+        if (wanted && !wanted.has(m.id)) continue;
+        const origin = /** @type {import('../types.js').MessageMeta} */ (JSON.parse(/** @type {string} */ (m.meta))).origin;
+        if (!origin || !this.store.queue(origin.queue)) continue;
+        if (this.store.moveBack(m, origin.queue, now)) { n++; this.store.bump(origin.queue, 'redriven', 1); woken.add(origin.queue); }
+      }
+      for (const name of woken) { this.wake.emit(name); this.enqueued.emit('queue', name); }
+      return n;
+    });
   }
 
   /**
@@ -247,13 +396,69 @@ export class QueueService {
     return this.store.purge(queue, which);
   }
 
-  /** Expired leases back to ready (or dead); dead letters past retention removed. */
+  /** Expired leases back to ready (or dead); messages past their TTL removed; dead letters past retention removed. */
   maintain() {
     const now = this.now();
-    const leases = this.store.reclaim(now);
+    const leases = this.reclaim(now);
+    const ttl = this.sweepExpired(now);
     const expired = this.store.purgeDead(now - this.limits.deadRetentionDays * 86_400_000);
     this.#announceDead(now, expired);
-    return { ...leases, expired };
+    return { ...leases, ttlExpired: ttl, expired };
+  }
+
+  /**
+   * Leases that ran out: the delivery counts; back to ready with the queue's backoff, or dead
+   * when the attempts are used up (push queues follow their own `push.retry`).
+   * @param {number} now
+   */
+  reclaim(now) {
+    return this.db.transaction(() => {
+      let retried = 0;
+      let buried = 0;
+      for (const m of this.store.expiredLeases(now)) {
+        const q = this.store.queue(m.queue);
+        if (!q) { this.store.deleteSeq(m.seq); continue; }
+        const rules = QueueService.rules(q);
+        if (m.attempts >= rules.maxAttempts) {
+          this.store.expireBury(m.seq, now);
+          this.#dead(q, /** @type {MessageRow} */ (this.store.get(q.name, m.id)), 'lease', now);
+          buried++;
+        } else {
+          this.store.expireRetry(m.seq, now + QueueStore.backoffMs(m.attempts, rules.backoffBaseSec, rules.backoffMaxSec));
+          this.store.bump(m.queue, 'expired', 1);
+          retried++;
+        }
+      }
+      return { retried, buried };
+    });
+  }
+
+  /**
+   * TTL sweep: a ready message past `expiresAt` is removed (counter `ttl_expired`, metric
+   * `queue_expired_total`), or moved to the queue's dead-letter queue with reason `expired` when it
+   * has one. A leased message is left to its consumer; it expires on the next sweep after it comes back.
+   * @param {number} now
+   */
+  sweepExpired(now) {
+    return this.db.transaction(() => {
+      let n = 0;
+      for (const m of this.store.expiredMessages(now)) {
+        const q = this.store.queue(m.queue);
+        this.store.bump(m.queue, 'ttl_expired', 1);
+        const target = q?.dead_letter_queue ? this.store.queue(q.dead_letter_queue) : undefined;
+        const depth = target ? this.store.depth(target.name) : 0;
+        if (q && target && depth + 1 <= this.limits.maxQueueDepth && (target.max_depth === 0 || depth + 1 <= target.max_depth)) {
+          this.store.moveToDlq(m, target.name, { queue: q.name, attempts: Number(m.attempts), lastError: m.last_error, reason: 'expired', at: new Date(now).toISOString() }, now);
+          this.dlqMoved.set(q.name, (this.dlqMoved.get(q.name) ?? 0) + 1);
+          this.wake.emit(target.name);
+          this.enqueued.emit('queue', target.name);
+        } else {
+          this.store.deleteSeq(m.seq);
+        }
+        n++;
+      }
+      return n;
+    });
   }
 
   /**
@@ -264,9 +469,12 @@ export class QueueService {
   #announceDead(now, expired) {
     const seen = this.deadSeen;
     const next = new Map();
+    const moved = this.dlqMoved;
+    this.dlqMoved = new Map();
     for (const [queue, s] of this.store.summary(now)) {
       next.set(queue, s.dead);
-      const grew = s.dead - (seen?.get(queue) ?? (seen ? 0 : s.dead));
+      // In-place dead letters that appeared since the last run, plus messages moved to a dead-letter queue meanwhile.
+      const grew = s.dead - (seen?.get(queue) ?? (seen ? 0 : s.dead)) + (seen ? (moved.get(queue) ?? 0) : 0);
       if (grew > 0) this.publisher.publish('ops.queue.dead_letter', { queue, count: grew, dead: s.dead });
     }
     this.deadSeen = next;

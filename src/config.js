@@ -37,11 +37,11 @@ export class Config {
 
   /**
    * Force-exit budget of a graceful shutdown: long-polls end at once on SIGTERM and plain requests
-   * are database-only, so the longest in-flight operation is a push delivery (`PUSH_TIMEOUT_MS`, 0
-   * when push is off); then the audit drain budget and a margin for the close calls. PM2's
+   * are database-only, so the longest in-flight operation is a push delivery (`PUSH_MAX_TIMEOUT_MS`,
+   * the ceiling of any queue's own `push.timeoutMs`, which defaults to `PUSH_TIMEOUT_MS`; 0 when push is off); then the audit drain budget and a margin for the close calls. PM2's
    * `kill_timeout` must exceed it; the ecosystem file assumes the largest values validation allows.
    */
-  get forceExitMs() { return (this.push?.timeoutMs ?? 0) + this.auditDrainMs + Config.SHUTDOWN_MARGIN_MS; }
+  get forceExitMs() { return (this.push?.maxTimeoutMs ?? 0) + this.auditDrainMs + Config.SHUTDOWN_MARGIN_MS; }
 
   /** @param {NodeJS.ProcessEnv} [env] @returns {Config} */
   static fromEnv(env = process.env) {
@@ -92,12 +92,18 @@ export class Config {
     const allowedHosts = r.list('PUSH_ALLOWED_HOSTS', '').map((h) => h.toLowerCase());
     // Private targets only for named hosts: never "any internal address".
     if (allowPrivate && allowedHosts.length === 0) throw new ConfigError('PUSH_ALLOWED_HOSTS is required when PUSH_ALLOW_PRIVATE is true');
+    const timeoutMs = r.integer('PUSH_TIMEOUT_MS', 10_000, { min: 500, max: 120_000 });
+    // The per-queue ceiling defaults to the server timeout, so the shutdown budget only grows when an
+    // operator raises it on purpose; 120 000 stays the hard cap the ecosystem file is sized for.
+    const maxTimeoutMs = r.integer('PUSH_MAX_TIMEOUT_MS', timeoutMs, { min: 500, max: 120_000 });
+    if (maxTimeoutMs < timeoutMs) throw new ConfigError('PUSH_MAX_TIMEOUT_MS must be >= PUSH_TIMEOUT_MS');
     return {
       secretsKey: Buffer.from(hex, 'hex'),
       allowHttp: r.boolean('PUSH_ALLOW_HTTP', false),
       allowPrivate,
       allowedHosts,
-      timeoutMs: r.integer('PUSH_TIMEOUT_MS', 10_000, { min: 500, max: 120_000 }),
+      timeoutMs,
+      maxTimeoutMs,
       intervalMs: r.integer('PUSH_INTERVAL_MS', 500, { min: 50, max: 60_000 }),
     };
   }

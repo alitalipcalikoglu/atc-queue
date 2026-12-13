@@ -53,5 +53,21 @@ export class Database extends CoreDatabase {
     ALTER TABLE queues ADD COLUMN push_secret TEXT;
     ALTER TABLE queues ADD COLUMN push_concurrency INTEGER NOT NULL DEFAULT 1;
     `,
+    `
+    -- 1.38: message TTL, dead-letter queues, per-queue depth cap and a push retry policy of its own.
+    -- default_ttl_sec 0 = messages do not expire; dead_letter_queue NULL = dead messages stay in this
+    -- table (state 'dead'); max_depth 0 = only MAX_QUEUE_DEPTH applies; push_retry JSON
+    -- {maxAttempts, backoffBaseSec, backoffCapSec} or NULL = the queue's pull settings; push_timeout_ms
+    -- NULL = PUSH_TIMEOUT_MS.
+    ALTER TABLE queues ADD COLUMN default_ttl_sec INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE queues ADD COLUMN dead_letter_queue TEXT;
+    ALTER TABLE queues ADD COLUMN max_depth INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE queues ADD COLUMN push_retry TEXT;
+    ALTER TABLE queues ADD COLUMN push_timeout_ms INTEGER;
+    -- expires_at NULL = never; meta JSON carries the origin of a message moved to a dead-letter queue.
+    ALTER TABLE messages ADD COLUMN expires_at INTEGER;
+    ALTER TABLE messages ADD COLUMN meta TEXT;
+    CREATE INDEX messages_expires ON messages (expires_at) WHERE expires_at IS NOT NULL;
+    `,
   ];
 }

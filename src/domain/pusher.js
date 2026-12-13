@@ -1,5 +1,7 @@
 import { CallError, HttpCaller, Signer } from '@atc-web/atc-service-core/http';
+import { Histogram } from '../metrics/histogram.js';
 import { QueueError } from './errors.js';
+import { QueueService } from './queue-service.js';
 
 /** @typedef {import('../types.js').QueueRow} QueueRow */
 /** @typedef {import('../types.js').MessageRow} MessageRow */
@@ -8,7 +10,8 @@ import { QueueError } from './errors.js';
  * Push delivery: for every unpaused queue with a `push_url`, due messages are leased like a pull
  * and POSTed one by one, at most `push_concurrency` per queue at once. A 2xx answer acks the
  * message; anything else (or a timeout) nacks it, so the queue's backoff, `maxAttempts` and dead
- * letters apply exactly as for pulled messages. The body is signed with the queue's secret
+ * letters apply exactly as for pulled messages, unless the queue sets its own `push.retry`
+ * (attempts and backoff of the push path only) or `push.timeoutMs`. The body is signed with the queue's secret
  * (`x-queue-signature: t=<unix>,v2=<hex HMAC-SHA256 of "<t>.POST\n<path?query>\n<body>">`, the webhook-out
  * format, bound to the receiver's path so a captured signature cannot be replayed against another route);
  * the target is SSRF-checked and its address pinned on every delivery.
@@ -16,6 +19,8 @@ import { QueueError } from './errors.js';
 export class Pusher {
   static SIGNATURE_HEADER = 'x-queue-signature';
   static USER_AGENT = 'atc-queue/1.0';
+  static DURATION_BUCKETS = [0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, 120];
+  static LAG_BUCKETS = [0.1, 0.5, 1, 2, 5, 10, 30, 60, 300, 900, 3600];
 
   /**
    * @param {object} deps
@@ -41,6 +46,10 @@ export class Pusher {
     this.timer = null;
     this.stopped = true;
     this.counters = { delivered: 0, failed: 0 };
+    /** Seconds one delivery took, per queue. */
+    this.duration = new Histogram('queue_push_duration_seconds', 'Seconds a push delivery took (request start to answer or failure), by queue.', 'queue', Pusher.DURATION_BUCKETS);
+    /** Seconds between a message becoming due and its push starting, per queue. */
+    this.lag = new Histogram('queue_push_lag_seconds', 'Seconds between a message becoming due and its push delivery starting, by queue.', 'queue', Pusher.LAG_BUCKETS);
     this.onWake = (/** @type {string} */ queue) => { const q = this.service.store.queue(queue); if (q?.push_url && !q.paused) this.#fill(q); };
   }
 
@@ -75,7 +84,7 @@ export class Pusher {
     const now = this.service.now();
     if (!this.service.store.hasDue(q.name, now)) return;
     // The lease outlives the delivery timeout, so a slow target never sees the same message twice at once.
-    const leaseMs = Math.max(q.visibility_sec * 1000, this.options.timeoutMs + 5_000);
+    const leaseMs = Math.max(q.visibility_sec * 1000, QueueService.pushTimeoutMs(q, this.options.timeoutMs) + 5_000);
     const got = this.service.db.transaction(() => this.service.store.claim(q.name, now, free, leaseMs));
     if (!got.length) return;
     this.service.store.bump(q.name, 'delivered', got.length);
@@ -104,6 +113,8 @@ export class Pusher {
   async #deliver(q, m) {
     const body = JSON.stringify({ id: m.id, queue: q.name, attempt: Number(m.attempts), priority: Number(m.priority), enqueuedAt: new Date(m.enqueued_at).toISOString(), body: JSON.parse(m.body) });
     const token = /** @type {string} */ (m.lease_token);
+    const started = this.service.now();
+    this.lag.observe(q.name, Math.max(0, started - Number(m.available_at)) / 1000);
     try {
       const target = await this.guard.resolve(/** @type {string} */ (q.push_url));
       const secret = this.box.open(/** @type {string} */ (q.push_secret));
@@ -115,8 +126,9 @@ export class Pusher {
         'x-queue-message-id': m.id,
         'x-queue-attempt': String(m.attempts),
         [Pusher.SIGNATURE_HEADER]: Signer.sign(body, Math.floor(this.service.now() / 1000), [secret], { method: 'POST', path: `${target.url.pathname}${target.url.search}` }),
-      }, this.options.timeoutMs);
+      }, QueueService.pushTimeoutMs(q, this.options.timeoutMs));
     } catch (err) {
+      this.duration.observe(q.name, Math.max(0, this.service.now() - started) / 1000);
       this.counters.failed++;
       const e = /** @type {CallError & { code?: string }} */ (err);
       const reason = (e.httpStatus ? `HTTP ${e.httpStatus}: ` : '') + (e.message ?? String(err));
@@ -126,6 +138,7 @@ export class Pusher {
     }
     // Recording the outcome is outside the try above: a database error here is not a failed delivery
     // (the target did get the message) and must not be answered with a nack carrying a misleading error.
+    this.duration.observe(q.name, Math.max(0, this.service.now() - started) / 1000);
     this.counters.delivered++;
     this.#settle(() => this.service.ack(q.name, m.id, token));
   }
