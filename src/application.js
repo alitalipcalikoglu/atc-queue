@@ -60,14 +60,15 @@ export class Application {
     this.timer = setInterval(maintain, config.limits.reapMs);
     this.timer.unref();
     const { shutdown } = Lifecycle.install({
-      // Long-polls end at once on SIGTERM; a push delivery in flight may need its whole timeout to settle.
-      forceExitMs: Math.max(30_000, (config.push?.timeoutMs ?? 0) + 10_000),
+      // Order and budget: core README "Shutdown order"; forceExitMs is derived in Config, kill_timeout in ecosystem.config.cjs exceeds it.
+      forceExitMs: config.forceExitMs,
       log: app.log,
       steps: [
         () => { if (this.timer) clearInterval(this.timer); this.service.stopping.abort(); },
         () => this.app?.close(),
         () => this.pusher?.stop(),
         () => this.publisher.close(),
+        async () => { const left = await this.audit.drain({ timeoutMs: config.auditDrainMs }); if (left.pending) app.log.warn(left, 'audit backlog not delivered within AUDIT_DRAIN_MS; the remaining events are lost'); },
         () => this.audit.close(),
         () => this.db.close(),
       ],

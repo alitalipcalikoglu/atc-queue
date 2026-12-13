@@ -23,9 +23,16 @@ events per queue). Acked messages are deleted; dead letters expire after `DEAD_R
 `/health` no I/O. `/ready` database ping cached 10 s; a failure answers `503 { status: 'unavailable', error: 'a dependency is not ready' }` and logs the cause (never returned: the route needs no credentials).
 
 ## Graceful shutdown
-`SIGTERM`: reaper stops, open long-polls end at once (answer with no messages), HTTP drains,
-audit flush, database closes. Force exit 30 s, or `PUSH_TIMEOUT_MS` + 10 s when that is longer (PM2 `kill_timeout` 35 s must be raised accordingly when `PUSH_TIMEOUT_MS` is raised above 25 s). Leased messages stay leased
-and are reclaimed after their leases expire on the next start.
+`SIGTERM`: reaper stops, open long-polls end at once (answer with no messages), HTTP drains, the push
+delivery in flight settles, the event publisher closes, `audit.drain({ timeoutMs: AUDIT_DRAIN_MS })`
+keeps delivering the buffered audit events with backoff until the buffer is empty or the budget is
+spent, `audit.close()` makes one last request per pending batch (what still fails is lost and logged
+once), the database closes, exit 0. The force-exit budget is derived, not fixed: `Config.forceExitMs`
+= `PUSH_TIMEOUT_MS` (0 when push is off) + `AUDIT_DRAIN_MS` + 5 000 margin = 20 000 ms by default. PM2's
+`kill_timeout` is 205 000 ms: it cannot read `.env`, so it covers the largest values validation allows
+(120 000 + 60 000 + 5 000 + 20 000 headroom); `test/shutdown.test.js` checks both. An unhandled
+rejection runs the same steps and exits 1. Leased messages stay leased and are reclaimed after their
+leases expire on the next start.
 
 ## Resource limits
 `MAX_MESSAGE_BYTES` 256 KiB, `MAX_QUEUE_DEPTH` 100 000, `MAX_BATCH` 100, `MAX_WAIT_SEC` 20,

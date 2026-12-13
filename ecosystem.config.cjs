@@ -19,7 +19,11 @@ module.exports = {
       max_memory_restart: '300M',
       wait_ready: true,         // process.send('ready') after listen()
       listen_timeout: 10000,
-      kill_timeout: 35000,      // SIGTERM: long-polls (max 25 s) end at once, HTTP drains; internal force-exit at 30 s
+      // SIGTERM: long-polls end at once, HTTP drains, the push delivery in flight settles, audit drain, close. Must exceed
+      // the service's own force-exit (Config.forceExitMs = PUSH_TIMEOUT_MS + AUDIT_DRAIN_MS + 5000 margin = 10 000 + 5 000
+      // + 5 000 = 20 000 ms with the default .env). PM2 cannot read .env, so this assumes the largest values validation
+      // allows: 120 000 + 60 000 + 5 000 + 20 000 headroom = 205 000.
+      kill_timeout: 205000,
       merge_logs: true,
       env: { NODE_ENV: 'production' },
     },

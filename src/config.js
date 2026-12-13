@@ -20,6 +20,7 @@ export class Config {
     this.trustProxy = v.trustProxy;
     this.tls = v.tls;
     this.audit = v.audit;
+    this.auditDrainMs = v.auditDrainMs;
     this.webhookOut = v.webhookOut;
     this.bodyLimit = v.bodyLimit;
     this.dbPath = v.dbPath;
@@ -30,6 +31,17 @@ export class Config {
     this.push = v.push;
     Object.freeze(this);
   }
+
+  /** Room for the close calls (server, pusher, publisher, database) after the longest operation and the audit drain. */
+  static SHUTDOWN_MARGIN_MS = 5_000;
+
+  /**
+   * Force-exit budget of a graceful shutdown: long-polls end at once on SIGTERM and plain requests
+   * are database-only, so the longest in-flight operation is a push delivery (`PUSH_TIMEOUT_MS`, 0
+   * when push is off); then the audit drain budget and a margin for the close calls. PM2's
+   * `kill_timeout` must exceed it; the ecosystem file assumes the largest values validation allows.
+   */
+  get forceExitMs() { return (this.push?.timeoutMs ?? 0) + this.auditDrainMs + Config.SHUTDOWN_MARGIN_MS; }
 
   /** @param {NodeJS.ProcessEnv} [env] @returns {Config} */
   static fromEnv(env = process.env) {
@@ -46,6 +58,7 @@ export class Config {
       trustProxy: r.boolean('TRUST_PROXY', false),
       tls: certPath ? { certPath, keyPath } : null,
       audit: parseAudit(r),
+      auditDrainMs: r.duration('AUDIT_DRAIN_MS', 5_000, { min: 0, max: 60_000 }),
       webhookOut: EventPublisher.parseEnv(r, ConfigError),
       // A batch of the largest messages must fit, plus JSON overhead, so that an oversized message is
       // answered with MESSAGE_TOO_LARGE rather than a bare 413 from the body parser.

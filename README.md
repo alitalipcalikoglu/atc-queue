@@ -72,6 +72,7 @@ Producing, consuming with a worker loop, retries and dead letters, scoped keys: 
 | `PUSH_TIMEOUT_MS`, `PUSH_INTERVAL_MS` | `10000`, `500` | Per delivery; how often push queues are scanned (an enqueue also starts delivery at once) |
 | `WEBHOOK_OUT_URL`, `WEBHOOK_OUT_API_KEY`, `WEBHOOK_OUT_TIMEOUT_MS` | empty, empty, `5000` | Publish events to atc-webhook-out (URL and key both or neither; a `publish` key) |
 | `AUDIT_URL`, `AUDIT_API_KEY` | empty | Forward audit events (both or neither) |
+| `AUDIT_DRAIN_MS` | `5000` | Shutdown budget for delivering the audit backlog (`30s` and the other duration forms are accepted, at most `60000`). The force-exit budget is `PUSH_TIMEOUT_MS` + `AUDIT_DRAIN_MS` + 5 000 (20 000 ms by default); PM2 `kill_timeout` (205 000) covers the largest values validation allows, see [docs/READINESS.md](docs/READINESS.md) |
 
 ## Breaking changes
 
