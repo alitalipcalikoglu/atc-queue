@@ -13,7 +13,8 @@ qadmin -X PUT $QUEUE/v1/queues/emails -d '{ "deadLetterQueue": "emails-dlq" }'
 ```
 
 The dead-letter queue must exist, must not be the queue itself and must not dead-letter back into it
-(`400 INVALID_ARGUMENT`). `"deadLetterQueue": null` detaches it; from then on dead messages stay in
+(`400 INVALID_ARGUMENT`), and a queue-scoped admin key may only name a queue inside its scope
+(`403 FORBIDDEN`). `"deadLetterQueue": null` detaches it; from then on dead messages stay in
 place again.
 
 ## What moves, and how
@@ -54,8 +55,9 @@ qadmin -X POST $QUEUE/v1/queues/emails-dlq/redrive -d '{ "ids": ["msg_a..."], "b
 
 Each message returns to its own origin queue (a dead-letter queue may collect from several), ready at
 once with `attempts: 0`, `lastError: null` and `meta: { "redrivenFrom": "emails-dlq" }`. Messages
-currently leased by a dead-letter consumer are skipped, as are messages whose origin queue was
-deleted; the count covers what moved. Without `back`, redrive keeps its old meaning (in-table dead
+currently leased by a dead-letter consumer are not touched; messages whose origin queue was deleted,
+or lies outside the calling key's queue scope, stay and are counted in `skipped`
+(`{ "redriven": 36, "skipped": 1 }`). Without `back`, redrive keeps its old meaning (in-table dead
 letters of this queue back to ready).
 
 ## Edge cases

@@ -364,26 +364,30 @@ export class QueueService {
   /**
    * Dead letters of this queue back to ready (attempts reset). With `back`, this queue is a
    * dead-letter queue and its ready messages that remember an origin go back to that origin queue
-   * instead; a message whose origin queue no longer exists stays.
-   * @param {string} queue @param {string[]|null} ids @param {{ back?: boolean }} [o]
+   * instead. A message is skipped (counted in `skipped`) when its origin queue no longer exists or
+   * lies outside `allowed`, the caller's queue scope (null = every queue): a scoped key cannot
+   * enqueue into a queue it may not touch through the back door of a redrive.
+   * @param {string} queue @param {string[]|null} ids @param {{ back?: boolean, allowed?: string[]|null }} [o]
+   * @returns {{ redriven: number, skipped: number }}
    */
-  redrive(queue, ids, { back = false } = {}) {
+  redrive(queue, ids, { back = false, allowed = null } = {}) {
     this.queue(queue);
     const now = this.now();
-    if (!back) return this.db.transaction(() => this.store.redrive(queue, ids, now));
+    if (!back) return this.db.transaction(() => ({ redriven: this.store.redrive(queue, ids, now), skipped: 0 }));
     return this.db.transaction(() => {
       const wanted = ids === null ? null : new Set(ids);
       let n = 0;
+      let skipped = 0;
       /** @type {Set<string>} */
       const woken = new Set();
       for (const m of this.store.originCandidates(queue)) {
         if (wanted && !wanted.has(m.id)) continue;
         const origin = /** @type {import('../types.js').MessageMeta} */ (JSON.parse(/** @type {string} */ (m.meta))).origin;
-        if (!origin || !this.store.queue(origin.queue)) continue;
+        if (!origin || !this.store.queue(origin.queue) || (allowed !== null && !allowed.includes(origin.queue))) { skipped++; continue; }
         if (this.store.moveBack(m, origin.queue, now)) { n++; this.store.bump(origin.queue, 'redriven', 1); woken.add(origin.queue); }
       }
       for (const name of woken) { this.wake.emit(name); this.enqueued.emit('queue', name); }
-      return n;
+      return { redriven: n, skipped };
     });
   }
 

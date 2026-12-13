@@ -78,7 +78,7 @@ test('API: produce, pull, ack, nack, extend, browse, dead letters, redrive, purg
   assert.equal(json(await app.inject({ url: '/v1/queues/jobs/messages?state=dead', headers: w })).items[0].id, second.id);
   assert.equal((await app.inject({ method: 'POST', url: '/v1/queues/jobs/redrive', headers: w, payload: { all: true } })).statusCode, 403, 'redrive is admin');
   assert.equal(json(await app.inject({ method: 'POST', url: '/v1/queues/jobs/redrive', headers: a, payload: {} })).error.code, 'INVALID_ARGUMENT');
-  assert.deepEqual(json(await app.inject({ method: 'POST', url: '/v1/queues/jobs/redrive', headers: a, payload: { ids: [second.id] } })), { redriven: 1 });
+  assert.deepEqual(json(await app.inject({ method: 'POST', url: '/v1/queues/jobs/redrive', headers: a, payload: { ids: [second.id] } })), { redriven: 1, skipped: 0 });
   const q = json(await app.inject({ url: '/v1/queues/jobs', headers: bearer(READ_KEY) }));
   assert.deepEqual(q.depth, { ready: 1, delayed: 1, leased: 0, dead: 0 });
   assert.deepEqual([q.counters.enqueued, q.counters.acked, q.counters.dead, q.counters.redriven], [3, 1, 1, 1]);

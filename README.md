@@ -37,7 +37,7 @@ Tests and type check: `npm test`, `npm run typecheck`.
 | GET | `/v1/queues` | read | Queues with depth |
 | PUT / GET / DELETE | `/v1/queues/:name` | admin / read / admin | Create or update settings; depth, oldest due, counters; delete (`force=true` with messages) |
 | POST | `/v1/queues/:name/purge` | admin | `{ state: ready\|dead\|all }` |
-| POST | `/v1/queues/:name/redrive` | admin | `{ ids }` or `{ all: true }`; `back: true` sends dead-lettered messages back to their origin queues |
+| POST | `/v1/queues/:name/redrive` | admin | `{ ids }` or `{ all: true }` → `{ redriven, skipped }`; `back: true` sends dead-lettered messages back to their origin queues (skipped: origin gone or outside the key's scope) |
 | POST | `/v1/queues/:name/messages` | write | Enqueue one (`201`, or `200` deduplicated; `429 QUEUE_FULL` at `maxDepth`/`MAX_QUEUE_DEPTH`) |
 | POST | `/v1/queues/:name/messages/batch` | write | Enqueue up to `MAX_BATCH` in one transaction; more is `413 BATCH_TOO_LARGE` |
 | GET | `/v1/queues/:name/messages` | read | Browse by `state`, cursor paging |
@@ -88,7 +88,7 @@ Producing, consuming with a worker loop, retries and dead letters, scoped keys: 
 
 ## Security notes
 
-- Every route checks the key's role (`read` | `write` | `readwrite` | `admin`, the platform scheme) before body validation, so a key without the role gets `403 FORBIDDEN` first, and its queue scope; scoped keys see only their queues in lists, stats and metrics.
+- Every route checks the key's role (`read` | `write` | `readwrite` | `admin`, the platform scheme) before body validation, so a key without the role gets `403 FORBIDDEN` first, and its queue scope; scoped keys see only their queues in lists, stats and metrics. The scope also binds what a queue may route into: a scoped admin may set a `deadLetterQueue` only inside its scope (`403 FORBIDDEN`), and `redrive { back: true }` skips messages whose origin queue is outside the key's scope (`skipped` in the response), so a scoped key cannot move messages into queues it may not touch.
 - Lease tokens are random and returned only to the puller; ack/nack/extend are fenced on them.
 - Message bodies are opaque JSON, never logged or audited.
 

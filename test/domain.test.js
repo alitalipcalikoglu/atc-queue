@@ -62,7 +62,7 @@ test('ack, extend, nack with backoff, dead-letter after max attempts, lease loss
   assert.equal(m.attempts, 2);
   assert.equal(service.nack('mail', m.id, /** @type {string} */ (m.lease_token), {}), 'dead', 'attempts used up');
   assert.equal(store.get('mail', message.id)?.state, 'dead');
-  assert.equal(service.redrive('mail', [message.id]), 1);
+  assert.equal(service.redrive('mail', [message.id]).redriven, 1);
   row = /** @type {any} */ (store.get('mail', message.id));
   assert.deepEqual([row.state, row.attempts, row.last_error], ['ready', 0, null]);
   [m] = await service.pull('mail', {});
@@ -90,7 +90,7 @@ test('expired leases are redelivered with backoff, then dead-lettered; old consu
   clock.advance(6_000);
   assert.deepEqual(service.maintain(), { retried: 0, buried: 1, ttlExpired: 0, expired: 0 });
   assert.equal(store.get('jobs', message.id)?.state, 'dead');
-  assert.equal(service.redrive('jobs', null), 1, 'redrive all');
+  assert.equal(service.redrive('jobs', null).redriven, 1, 'redrive all');
 });
 
 test('long-poll waits for a message, pause holds deliveries, purge, delete, dead retention', async () => {

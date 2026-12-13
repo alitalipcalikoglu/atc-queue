@@ -114,7 +114,10 @@ export class QueueApi {
     });
 
     api.put('/queues/:name', { config: { audit: AuditClient.route('atc-queue.queue.upsert', target, (r, b) => ({ created: b.created, settings: QueueApi.redact(r.body) })) }, ...admin, schema: { params: Schemas.queueParams, body: Schemas.putQueue } }, async (request, reply) => {
-      const { queue, created } = s.putQueue(q(request), /** @type {any} */ (request.body ?? {}), request.apiKey.id);
+      const body = /** @type {{ deadLetterQueue?: string|null }} */ (request.body ?? {});
+      // The dead-letter queue receives this queue's messages: a scoped key may only route into queues it may touch.
+      if (typeof body.deadLetterQueue === 'string') ApiKeyAuth.assertQueue(request.apiKey, body.deadLetterQueue);
+      const { queue, created } = s.putQueue(q(request), /** @type {any} */ (body), request.apiKey.id);
       return reply.code(created ? 201 : 200).send({ created, queue: Views.queue(queue) });
     });
 
@@ -131,10 +134,11 @@ export class QueueApi {
 
     api.post('/queues/:name/purge', { config: { idempotent: true, audit: AuditClient.route('atc-queue.queue.purge', target, (r, b) => ({ state: /** @type {any} */ (r.body).state, removed: b.removed })) }, ...admin, schema: { params: Schemas.queueParams, body: Schemas.purge } }, async (request) => ({ removed: s.purge(q(request), /** @type {any} */ (request.body).state) }));
 
-    api.post('/queues/:name/redrive', { config: { idempotent: true, audit: AuditClient.route('atc-queue.message.redrive', target, (r, b) => ({ redriven: b.redriven, ...(/** @type {any} */ (r.body)?.back ? { back: true } : {}) })) }, ...admin, schema: { params: Schemas.queueParams, body: Schemas.redrive } }, async (request) => {
+    api.post('/queues/:name/redrive', { config: { idempotent: true, audit: AuditClient.route('atc-queue.message.redrive', target, (r, b) => ({ redriven: b.redriven, ...(/** @type {any} */ (r.body)?.back ? { back: true, skipped: b.skipped } : {}) })) }, ...admin, schema: { params: Schemas.queueParams, body: Schemas.redrive } }, async (request) => {
       const b = /** @type {{ ids?: string[], all?: true, back?: boolean }} */ (request.body ?? {});
       if (!b.ids && !b.all) throw new QueueError('INVALID_ARGUMENT', 'name the messages in ids, or pass all: true');
-      return { redriven: s.redrive(q(request), b.all ? null : /** @type {string[]} */ (b.ids), { back: b.back === true }) };
+      // Redrive back enqueues into the origin queues: a scoped key may only send messages to queues it may touch.
+      return s.redrive(q(request), b.all ? null : /** @type {string[]} */ (b.ids), { back: b.back === true, allowed: request.apiKey.queues });
     });
 
     // ---- data plane

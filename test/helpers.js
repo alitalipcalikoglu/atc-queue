@@ -9,10 +9,12 @@ export const ADMIN_KEY = 'a'.repeat(40);
 export const RW_KEY = 'k'.repeat(40);
 export const READ_KEY = 'r'.repeat(40);
 export const WORKER_KEY = 'w'.repeat(40);
+/** Admin scoped to `emails` and `emails-dlq`. */
+export const SCOPED_ADMIN_KEY = 's'.repeat(40);
 
 /** @param {Record<string, string>} [overrides] */
 export function testEnv(overrides = {}) {
-  return { PORT: '0', ALLOW_EPHEMERAL_PORT: 'true', ALLOW_INSECURE_URLS: 'true', LOG_LEVEL: 'silent', DB_PATH: ':memory:', QUEUE_API_KEYS: `console:${ADMIN_KEY}:admin,app:${RW_KEY},dash:${READ_KEY}:read,mailer:${WORKER_KEY}:write:emails`, ...overrides };
+  return { PORT: '0', ALLOW_EPHEMERAL_PORT: 'true', ALLOW_INSECURE_URLS: 'true', LOG_LEVEL: 'silent', DB_PATH: ':memory:', QUEUE_API_KEYS: `console:${ADMIN_KEY}:admin,app:${RW_KEY},dash:${READ_KEY}:read,mailer:${WORKER_KEY}:write:emails,mailops:${SCOPED_ADMIN_KEY}:admin:emails+emails-dlq`, ...overrides };
 }
 
 /** A clock tests move by hand. */

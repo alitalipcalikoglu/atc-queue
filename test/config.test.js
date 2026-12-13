@@ -6,7 +6,7 @@ import { testEnv } from './helpers.js';
 test('Config: defaults, roles, queue scopes', () => {
   const c = Config.fromEnv(testEnv({ PORT: '' }));
   assert.equal(c.port, 3016);
-  assert.deepEqual(c.apiKeys.map((k) => [k.id, k.role, k.queues]), [['console', 'admin', null], ['app', 'readwrite', null], ['dash', 'read', null], ['mailer', 'write', ['emails']]]);
+  assert.deepEqual(c.apiKeys.map((k) => [k.id, k.role, k.queues]), [['console', 'admin', null], ['app', 'readwrite', null], ['dash', 'read', null], ['mailer', 'write', ['emails']], ['mailops', 'admin', ['emails', 'emails-dlq']]]);
   assert.deepEqual([c.limits.maxMessageBytes, c.limits.maxBatch, c.limits.maxWaitSec, c.limits.deadRetentionDays], [262144, 100, 20, 14]);
   assert.ok(c.bodyLimit >= c.limits.maxMessageBytes * c.limits.maxBatch, 'a full batch of the largest messages fits the body limit');
   assert.ok(Config.fromEnv(testEnv({ MAX_MESSAGE_BYTES: '1048576', MAX_BATCH: '50' })).bodyLimit >= 50 * 1_048_576);

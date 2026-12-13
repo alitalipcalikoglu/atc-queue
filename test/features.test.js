@@ -9,7 +9,7 @@ import { QueueService } from '../src/domain/queue-service.js';
 import { QueueApi } from '../src/http/queue-api.js';
 import { PushGuard } from '../src/net/push-guard.js';
 import { QueueStore } from '../src/store/queue-store.js';
-import { ADMIN_KEY, READ_KEY, RW_KEY, bearer, buildApp, manualClock, testEnv } from './helpers.js';
+import { ADMIN_KEY, READ_KEY, RW_KEY, SCOPED_ADMIN_KEY, bearer, buildApp, manualClock, testEnv } from './helpers.js';
 
 const json = (/** @type {import('light-my-request').Response} */ r) => JSON.parse(r.body);
 const H = { ...bearer(ADMIN_KEY) };
@@ -116,15 +116,15 @@ test('dead-letter queues: dead messages move with their origin, redrive back ret
   await app.inject({ method: 'POST', url: `/v1/queues/jobs-dlq/messages/${fromDlq.id}/nack`, headers: W, payload: { leaseToken: fromDlq.leaseToken, delaySec: 0 } });
   // Redrive back: ids or all; attempts reset, origin becomes redrivenFrom.
   res = await app.inject({ method: 'POST', url: '/v1/queues/jobs-dlq/redrive', headers: H, payload: { ids: [ids[0]], back: true } });
-  assert.deepEqual(json(res), { redriven: 1 });
+  assert.deepEqual(json(res), { redriven: 1, skipped: 0 });
   const back = json(await app.inject({ url: `/v1/queues/jobs/messages/${ids[0]}`, headers: H })).message;
   assert.deepEqual([back.state, back.attempts, back.meta, back.lastError], ['ready', 0, { redrivenFrom: 'jobs-dlq' }, null]);
   assert.equal(store.counters('jobs').redriven, 1);
   res = await app.inject({ method: 'POST', url: '/v1/queues/jobs-dlq/redrive', headers: H, payload: { all: true, back: true } });
-  assert.deepEqual(json(res), { redriven: 2 });
+  assert.deepEqual(json(res), { redriven: 2, skipped: 0 });
   assert.equal(json(await app.inject({ url: '/v1/queues/jobs-dlq', headers: H })).depth.ready, 0);
   // Plain redrive (no back) on a queue without in-table dead letters does nothing.
-  assert.deepEqual(json(await app.inject({ method: 'POST', url: '/v1/queues/jobs/redrive', headers: H, payload: { all: true } })), { redriven: 0 });
+  assert.deepEqual(json(await app.inject({ method: 'POST', url: '/v1/queues/jobs/redrive', headers: H, payload: { all: true } })), { redriven: 0, skipped: 0 });
   // Deleting the DLQ is refused while queues use it; force detaches them.
   res = await app.inject({ method: 'DELETE', url: '/v1/queues/jobs-dlq', headers: H });
   assert.deepEqual([res.statusCode, json(res).error.code, json(res).error.details.users], [409, 'QUEUE_NOT_EMPTY', ['jobs']]);
@@ -221,4 +221,36 @@ test('push: a queue retry policy and timeout of its own; histograms on /metrics;
   assert.match(metrics, /queue_push_lag_seconds_bucket\{queue="flaky",le="0.1"\} 3/, 'messages were pushed within 100 ms of becoming due');
   assert.match(metrics, /queue_push_lag_seconds_sum\{queue="flaky"\} /);
   assert.deepEqual(json(await app.inject({ url: '/v1/info' })).capabilities.slice(-6), ['batch-ack', 'dead-letter-queues', 'max-depth', 'push', 'push-retry'].length === 5 ? ['ttl', 'batch-ack', 'dead-letter-queues', 'max-depth', 'push', 'push-retry'] : []);
+});
+
+test('Security: a queue-scoped admin cannot route dead letters into, or redrive them back into, queues outside its scope', async (t) => {
+  const { app, store } = await buildApp();
+  t.after(() => app.close());
+  const S = bearer(SCOPED_ADMIN_KEY);
+  await app.inject({ method: 'PUT', url: '/v1/queues/other', headers: H, payload: {} });
+  await app.inject({ method: 'PUT', url: '/v1/queues/other-dlq', headers: H, payload: {} });
+  await app.inject({ method: 'PUT', url: '/v1/queues/emails-dlq', headers: S, payload: {} });
+  // Routing into a queue outside the scope is refused like touching it directly; inside the scope it works.
+  let res = await app.inject({ method: 'PUT', url: '/v1/queues/emails', headers: S, payload: { deadLetterQueue: 'other' } });
+  assert.deepEqual([res.statusCode, json(res).error.code], [403, 'FORBIDDEN']);
+  assert.equal(store.queue('emails'), undefined, 'nothing was created');
+  res = await app.inject({ method: 'PUT', url: '/v1/queues/emails', headers: S, payload: { deadLetterQueue: 'emails-dlq', maxAttempts: 1 } });
+  assert.equal(res.statusCode, 201, res.body);
+  // A dead letter from an out-of-scope queue lands in the scoped admin's DLQ (configured by a full admin).
+  await app.inject({ method: 'PUT', url: '/v1/queues/other', headers: H, payload: { deadLetterQueue: 'emails-dlq', maxAttempts: 1 } });
+  const [m] = json(await app.inject({ method: 'POST', url: '/v1/queues/other/messages/batch', headers: W, payload: { messages: [{ body: 'x' }] } })).items.map((/** @type {{ message: object }} */ i) => i.message);
+  const [pulled] = json(await app.inject({ method: 'POST', url: '/v1/queues/other/pull', headers: W, payload: { max: 1 } })).messages;
+  await app.inject({ method: 'POST', url: `/v1/queues/other/messages/${m.id}/nack`, headers: W, payload: { leaseToken: pulled.leaseToken, error: 'boom' } });
+  const own = json(await app.inject({ method: 'POST', url: '/v1/queues/emails/messages', headers: W, payload: { body: 'y' } })).message;
+  const [p2] = json(await app.inject({ method: 'POST', url: '/v1/queues/emails/pull', headers: W, payload: { max: 1 } })).messages;
+  await app.inject({ method: 'POST', url: `/v1/queues/emails/messages/${own.id}/nack`, headers: W, payload: { leaseToken: p2.leaseToken, dead: true } });
+  assert.deepEqual([store.get('emails-dlq', m.id)?.state, store.get('emails-dlq', own.id)?.state], ['ready', 'ready']);
+  // Redrive back with the scoped key: the message bound for "other" is skipped, its own goes home.
+  res = await app.inject({ method: 'POST', url: '/v1/queues/emails-dlq/redrive', headers: S, payload: { all: true, back: true } });
+  assert.deepEqual([res.statusCode, json(res)], [200, { redriven: 1, skipped: 1 }]);
+  assert.deepEqual([store.get('emails-dlq', m.id)?.state, store.get('emails', own.id)?.state], ['ready', 'ready']);
+  // A full admin sends the rest home.
+  res = await app.inject({ method: 'POST', url: '/v1/queues/emails-dlq/redrive', headers: H, payload: { all: true, back: true } });
+  assert.deepEqual(json(res), { redriven: 1, skipped: 0 });
+  assert.equal(store.get('other', m.id)?.state, 'ready');
 });
