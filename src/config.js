@@ -37,6 +37,7 @@ export class Config {
     const keyPath = r.optional('TLS_KEY_PATH');
     if (Boolean(certPath) !== Boolean(keyPath)) throw new ConfigError('TLS_CERT_PATH and TLS_KEY_PATH must be set together');
     const maxMessageBytes = r.integer('MAX_MESSAGE_BYTES', 262_144, { min: 256, max: 16_777_216 });
+    const maxBatch = r.integer('MAX_BATCH', 100, { min: 1, max: 1_000 });
     return new Config({
       port: r.integer('PORT', 3016, { min: 0, max: 65535 }),
       host: r.optional('HOST') || '0.0.0.0',
@@ -45,8 +46,9 @@ export class Config {
       tls: certPath ? { certPath, keyPath } : null,
       audit: parseAudit(r),
       webhookOut: EventPublisher.parseEnv(r, ConfigError),
-      // A batch of the largest messages must fit, plus JSON overhead.
-      bodyLimit: r.integer('BODY_LIMIT', Math.max(1_048_576, maxMessageBytes * 2), { min: 16_384 }),
+      // A batch of the largest messages must fit, plus JSON overhead, so that an oversized message is
+      // answered with MESSAGE_TOO_LARGE rather than a bare 413 from the body parser.
+      bodyLimit: r.integer('BODY_LIMIT', Math.max(1_048_576, maxMessageBytes * maxBatch + 65_536), { min: 16_384 }),
       dbPath: r.optional('DB_PATH') || './data/queue.db',
       dbBackupDir: r.optional('DB_BACKUP_DIR') || undefined,
       apiKeys: Config.#parseApiKeys(r.required('QUEUE_API_KEYS')),
@@ -54,7 +56,7 @@ export class Config {
       limits: {
         maxMessageBytes,
         maxQueueDepth: r.integer('MAX_QUEUE_DEPTH', 100_000, { min: 1 }),
-        maxBatch: r.integer('MAX_BATCH', 100, { min: 1, max: 1_000 }),
+        maxBatch,
         maxWaitSec: r.integer('MAX_WAIT_SEC', 20, { min: 0, max: 25 }),
         maxQueues: r.integer('MAX_QUEUES', 500, { min: 1 }),
         deadRetentionDays: r.integer('DEAD_RETENTION_DAYS', 14, { min: 1 }),

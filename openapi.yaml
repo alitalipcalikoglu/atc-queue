@@ -244,7 +244,7 @@ paths:
       operationId: atc-queue.messages.enqueueBatch
       parameters:
         - $ref: '#/components/parameters/IdempotencyKeyHeader'
-      summary: Enqueue up to MAX_BATCH messages in one transaction (write)
+      summary: Enqueue up to MAX_BATCH messages in one transaction (write); more items than MAX_BATCH (default 100) is 400 VALIDATION_FAILED
       tags: [messages]
       requestBody:
         required: true
@@ -274,6 +274,7 @@ paths:
       requestBody:
         content:
           application/json:
+            # `max` is bounded by MAX_BATCH (default 100) at runtime: over it is 400 VALIDATION_FAILED.
             schema: { type: object, additionalProperties: false, properties: { max: { type: integer, minimum: 1, maximum: 1000 }, visibilitySec: { type: integer, minimum: 1, maximum: 43200 }, waitSec: { type: integer, minimum: 0, maximum: 25 } } }
       responses:
         "200":

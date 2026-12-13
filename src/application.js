@@ -60,7 +60,8 @@ export class Application {
     this.timer = setInterval(maintain, config.limits.reapMs);
     this.timer.unref();
     const { shutdown } = Lifecycle.install({
-      forceExitMs: 30_000,
+      // Long-polls end at once on SIGTERM; a push delivery in flight may need its whole timeout to settle.
+      forceExitMs: Math.max(30_000, (config.push?.timeoutMs ?? 0) + 10_000),
       log: app.log,
       steps: [
         () => { if (this.timer) clearInterval(this.timer); this.service.stopping.abort(); },

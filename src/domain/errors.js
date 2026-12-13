@@ -4,7 +4,6 @@ export class QueueError extends Error {
   static STATUS = {
     QUEUE_NOT_FOUND: 404,
     MESSAGE_NOT_FOUND: 404,
-    QUEUE_EXISTS: 409,
     QUEUE_NOT_EMPTY: 409,
     QUEUE_FULL: 409,
     LIMIT_EXCEEDED: 409,

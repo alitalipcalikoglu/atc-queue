@@ -22,7 +22,7 @@ export class Pusher {
    * @param {import('../net/push-guard.js').PushGuard} deps.guard
    * @param {import('@atc-web/atc-service-core/secrets').SecretBox} deps.box
    * @param {{ timeoutMs: number, intervalMs: number }} deps.options
-   * @param {{ warn: (obj: object, msg: string) => void }} deps.log
+   * @param {{ warn: (obj: object, msg: string) => void, error: (obj: object, msg: string) => void }} deps.log
    * @param {(target: import('@atc-web/atc-service-core/http').VettedTarget, body: string, headers: Record<string, string>, timeoutMs: number) => Promise<unknown>} [deps.send]  For tests.
    */
   constructor({ service, guard, box, options, log, send = (t, body, headers, ms) => HttpCaller.send(t, 'POST', headers, body, ms, 'push target') }) {
@@ -80,12 +80,21 @@ export class Pusher {
     this.service.store.bump(q.name, 'delivered', got.length);
     for (const m of got) {
       this.inFlight.set(q.name, (this.inFlight.get(q.name) ?? 0) + 1);
-      const p = this.#deliver(q, m).finally(() => {
-        this.inFlight.set(q.name, (this.inFlight.get(q.name) ?? 1) - 1);
-        this.pending.delete(p);
-        const fresh = this.service.store.queue(q.name);
-        if (fresh?.push_url && !fresh.paused) this.#fill(fresh);
-      });
+      // Nothing may escape this chain: an unhandled rejection would take the whole process down through
+      // Lifecycle. A delivery whose outcome could not be recorded keeps its lease and is redelivered when
+      // the lease expires.
+      const p = this.#deliver(q, m)
+        .catch((err) => this.log.error({ queue: q.name, messageId: m.id, err }, 'push outcome could not be recorded; the lease expires and the message is redelivered'))
+        .finally(() => {
+          this.inFlight.set(q.name, (this.inFlight.get(q.name) ?? 1) - 1);
+          this.pending.delete(p);
+          try {
+            const fresh = this.service.store.queue(q.name);
+            if (fresh?.push_url && !fresh.paused) this.#fill(fresh);
+          } catch (err) {
+            this.log.error({ queue: q.name, err }, 'push refill failed; the next scan retries');
+          }
+        });
       this.pending.add(p);
     }
   }
@@ -106,15 +115,18 @@ export class Pusher {
         'x-queue-attempt': String(m.attempts),
         [Pusher.SIGNATURE_HEADER]: Signer.sign(body, Math.floor(this.service.now() / 1000), [secret]),
       }, this.options.timeoutMs);
-      this.counters.delivered++;
-      this.#settle(() => this.service.ack(q.name, m.id, token));
     } catch (err) {
       this.counters.failed++;
       const e = /** @type {CallError & { code?: string }} */ (err);
       const reason = (e.httpStatus ? `HTTP ${e.httpStatus}: ` : '') + (e.message ?? String(err));
       this.log.warn({ queue: q.name, messageId: m.id, attempt: m.attempts, err: reason }, 'push delivery failed');
       this.#settle(() => this.service.nack(q.name, m.id, token, { error: reason }));
+      return;
     }
+    // Recording the outcome is outside the try above: a database error here is not a failed delivery
+    // (the target did get the message) and must not be answered with a nack carrying a misleading error.
+    this.counters.delivered++;
+    this.#settle(() => this.service.ack(q.name, m.id, token));
   }
 
   /** The lease may be gone (queue purged or deleted meanwhile); that is not an error here. @param {() => unknown} fn */

@@ -102,3 +102,14 @@ test('API: long-poll pull returns as soon as a message arrives; body caps', asyn
   const big = await app.inject({ method: 'POST', url: '/v1/queues/q/messages', headers: bearer(RW_KEY), payload: { body: 'x'.repeat(500) } });
   assert.deepEqual([big.statusCode, json(big).error.code], [413, 'MESSAGE_TOO_LARGE']);
 });
+
+test('API: pull max and batch size over MAX_BATCH are validation errors, not conflicts', async (t) => {
+  const { app } = await buildApp({ MAX_BATCH: '3' });
+  t.after(() => app.close());
+  await app.inject({ method: 'PUT', url: '/v1/queues/q', headers: bearer(ADMIN_KEY), payload: {} });
+  const pull = await app.inject({ method: 'POST', url: '/v1/queues/q/pull', headers: bearer(RW_KEY), payload: { max: 4 } });
+  assert.deepEqual([pull.statusCode, json(pull).error.code], [400, 'VALIDATION_FAILED']);
+  const batch = await app.inject({ method: 'POST', url: '/v1/queues/q/messages/batch', headers: bearer(RW_KEY), payload: { messages: [{ body: 1 }, { body: 2 }, { body: 3 }, { body: 4 }] } });
+  assert.deepEqual([batch.statusCode, json(batch).error.code], [400, 'VALIDATION_FAILED']);
+  assert.equal((await app.inject({ method: 'POST', url: '/v1/queues/q/pull', headers: bearer(RW_KEY), payload: { max: 3 } })).statusCode, 200);
+});

@@ -31,6 +31,18 @@ export class Schemas {
   };
   static batch = { type: 'object', additionalProperties: false, required: ['messages'], properties: { messages: { type: 'array', minItems: 1, maxItems: 1_000, items: Schemas.message } } };
   static pull = { type: 'object', additionalProperties: false, properties: { max: { type: 'integer', minimum: 1, maximum: 1_000 }, visibilitySec: { type: 'integer', minimum: 1, maximum: 43_200 }, waitSec: Schemas.sec(25) } };
+
+  /**
+   * `batch` and `pull` bounded by the configured `MAX_BATCH`, so that a request over the limit is a
+   * `400 VALIDATION_FAILED` like any other shape error instead of a `409` from the domain.
+   * @param {number} maxBatch
+   */
+  static bounded(maxBatch) {
+    return {
+      batch: { ...Schemas.batch, properties: { messages: { ...Schemas.batch.properties.messages, maxItems: maxBatch } } },
+      pull: { ...Schemas.pull, properties: { ...Schemas.pull.properties, max: { type: 'integer', minimum: 1, maximum: maxBatch } } },
+    };
+  }
   static ack = { type: 'object', additionalProperties: false, required: ['leaseToken'], properties: { leaseToken: Schemas.token } };
   static nack = { type: 'object', additionalProperties: false, required: ['leaseToken'], properties: { leaseToken: Schemas.token, delaySec: Schemas.sec(1_209_600), error: { type: 'string', maxLength: 1_000 }, dead: { type: 'boolean' } } };
   static extend = { type: 'object', additionalProperties: false, required: ['leaseToken', 'visibilitySec'], properties: { leaseToken: Schemas.token, visibilitySec: { type: 'integer', minimum: 1, maximum: 43_200 } } };

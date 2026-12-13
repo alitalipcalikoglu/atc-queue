@@ -40,7 +40,7 @@ async function system(env = {}) {
   const p = /** @type {import('../src/types.js').PushConfig} */ (config.push);
   const push = { guard: new PushGuard({ allowHttp: p.allowHttp, allowPrivate: p.allowPrivate, allowedHosts: p.allowedHosts }), box: new SecretBox(p.secretsKey) };
   const service = new QueueService({ db, store, limits: config.limits, push });
-  const pusher = new Pusher({ service, guard: push.guard, box: push.box, options: { timeoutMs: p.timeoutMs, intervalMs: 50 }, log: { warn: () => {} } });
+  const pusher = new Pusher({ service, guard: push.guard, box: push.box, options: { timeoutMs: p.timeoutMs, intervalMs: 50 }, log: { warn: () => {}, error: () => {} } });
   const app = await new QueueApi({ config, service, db, version: '0.0.0', pusher }).build();
   await app.ready();
   return { app, service, store, pusher, db };
@@ -147,4 +147,33 @@ test('push: a paused queue is not delivered; the audit trail never carries the s
   await app.close();
   assert.deepEqual(QueueApi.redact({ paused: true, push: { url: 'https://x', secret: SECRET } }), { paused: true, push: { url: 'https://x', secret: '[redacted]' } });
   assert.deepEqual(QueueApi.redact({ push: null }), { push: null });
+});
+
+test('push: a database error after the call is logged, not an unhandled rejection; the message keeps its lease', async () => {
+  receiver.seen = [];
+  receiver.status = 200;
+  const { app, pusher, service } = await system();
+  /** @type {string[]} */ const errors = [];
+  pusher.log = { warn: () => {}, error: (_o, msg) => { errors.push(msg); } };
+  /** @type {unknown[]} */ const unhandled = [];
+  const onUnhandled = (/** @type {unknown} */ r) => unhandled.push(r);
+  process.on('unhandledRejection', onUnhandled);
+  try {
+    await app.inject({ method: 'PUT', url: '/v1/queues/busy', headers: bearer(ADMIN_KEY), payload: { push: { url: receiver.url, secret: SECRET } } });
+    const sent = (await app.inject({ method: 'POST', url: '/v1/queues/busy/messages', headers: bearer(RW_KEY), payload: { body: 1 } })).json().message;
+    const ack = service.ack.bind(service);
+    service.ack = () => { throw new Error('SQLITE_BUSY: database is locked'); };
+    pusher.start();
+    await until(() => errors.length === 1);
+    await new Promise((r) => setImmediate(r));
+    service.ack = ack;
+    assert.deepEqual(unhandled, []);
+    assert.match(errors[0], /could not be recorded/);
+    assert.equal(service.message('busy', sent.id).state, 'leased', 'the lease stays; it expires and the message is redelivered');
+    assert.equal(pusher.pending.size, 0, 'the slot is released');
+  } finally {
+    process.off('unhandledRejection', onUnhandled);
+    await pusher.stop();
+    await app.close();
+  }
 });

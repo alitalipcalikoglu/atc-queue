@@ -143,13 +143,14 @@ export class QueueApi {
       return reply.code(r.deduplicated ? 200 : 201).send({ message: Views.message(r.message, now()), deduplicated: r.deduplicated });
     });
 
-    api.post('/queues/:name/messages/batch', { config: { idempotent: true }, ...write, schema: { params: Schemas.queueParams, body: Schemas.batch } }, async (request, reply) => {
+    const bounded = Schemas.bounded(this.config.limits.maxBatch);
+    api.post('/queues/:name/messages/batch', { config: { idempotent: true }, ...write, schema: { params: Schemas.queueParams, body: bounded.batch } }, async (request, reply) => {
       const out = s.enqueue(q(request), /** @type {any} */ (request.body).messages, request.apiKey.id);
       this.counters.enqueued += out.filter((r) => !r.deduplicated).length;
       return reply.code(201).send({ items: out.map((r) => ({ message: Views.message(r.message, now()), deduplicated: r.deduplicated })) });
     });
 
-    api.post('/queues/:name/pull', { ...write, schema: { params: Schemas.queueParams, body: Schemas.pull } }, async (request) => {
+    api.post('/queues/:name/pull', { ...write, schema: { params: Schemas.queueParams, body: bounded.pull } }, async (request) => {
       const controller = new AbortController();
       request.raw.once('close', () => controller.abort());
       const got = await s.pull(q(request), /** @type {any} */ (request.body ?? {}), controller.signal);

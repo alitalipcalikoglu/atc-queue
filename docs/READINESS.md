@@ -24,12 +24,12 @@ Migrations by `user_version`, snapshot before upgrading, no down migrations.
 
 ## Graceful shutdown
 `SIGTERM`: reaper stops, open long-polls end at once (answer with no messages), HTTP drains,
-audit flush, database closes. Force exit 30 s; PM2 `kill_timeout` 35 s. Leased messages stay leased
+audit flush, database closes. Force exit 30 s, or `PUSH_TIMEOUT_MS` + 10 s when that is longer (PM2 `kill_timeout` 35 s must be raised accordingly when `PUSH_TIMEOUT_MS` is raised above 25 s). Leased messages stay leased
 and are reclaimed after their leases expire on the next start.
 
 ## Resource limits
 `MAX_MESSAGE_BYTES` 256 KiB, `MAX_QUEUE_DEPTH` 100 000, `MAX_BATCH` 100, `MAX_WAIT_SEC` 20,
-`MAX_QUEUES` 500, `BODY_LIMIT` 2 x message size (≥ 1 MiB), `RATE_LIMIT_MAX` 6 000/min per key.
+`MAX_QUEUES` 500, `BODY_LIMIT` `MAX_BATCH` x message size + 64 KiB (≥ 1 MiB), `RATE_LIMIT_MAX` 6 000/min per key.
 
 ## Timeouts
 Long-poll ≤ `MAX_WAIT_SEC`; an idle poll peeks with a read-only query every 200 ms (no write lock) and an enqueue in the same process wakes it at once; ends when the client disconnects.
