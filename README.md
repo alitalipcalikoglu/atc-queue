@@ -51,7 +51,7 @@ Errors: `{ "error": { "code", "message" } }` — `VALIDATION_FAILED`, `INVALID_A
 
 ## Conventions
 
-- Lists answer `{ items, nextCursor }`; pass `nextCursor` back as `cursor`. Queues are a complete list (`nextCursor: null`); messages page in queue order. Messages have `msg_<time><random>` ids (the platform's one id format); queue names are natural keys.
+- Lists answer `{ items, nextCursor }`; pass `nextCursor` back as `cursor`. Queues are a complete list (`nextCursor: null`); messages page in queue order with an opaque cursor (one the list did not issue is `400 INVALID_CURSOR`). Messages have `msg_<time><random>` ids (the platform's one id format); queue names are natural keys.
 - Enqueue, batch enqueue, purge and redrive honour `Idempotency-Key`: a repeat with the same key (per API key and caller — the console's `X-Actor` counts — for 24 h) replays the first 2xx answer with `Idempotent-Replayed: true`; another body is `409 IDEMPOTENCY_MISMATCH`. `dedupeKey` still deduplicates while the message exists. Pull, ack, nack and extend are never replayed.
 
 ## Examples

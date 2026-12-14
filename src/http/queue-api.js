@@ -4,6 +4,7 @@ import Fastify from 'fastify';
 import { AuditClient } from '@atc-web/atc-service-core/audit';
 import { createErrorHandler, registerInfo, registerOpenApi, registerProbes, registerRequestContext, requestOptions } from '@atc-web/atc-service-core/fastify';
 import { Idempotency } from '@atc-web/atc-service-core/idempotency';
+import { Cursor, Page } from '@atc-web/atc-service-core/pagination';
 import { QueueError } from '../domain/errors.js';
 import { ApiKeyAuth } from './api-key-auth.js';
 import { Schemas } from './schemas.js';
@@ -202,9 +203,10 @@ export class QueueApi {
       s.queue(name);
       const qs = /** @type {{ state?: any, limit?: string, cursor?: string }} */ (request.query);
       const limit = qs.limit ? Number(qs.limit) : 50;
-      const rows = s.store.list(name, { state: qs.state, after: qs.cursor ? Number(qs.cursor) : 0, limit: limit + 1 }, now());
-      const page = rows.slice(0, limit);
-      return { items: page.map((m) => Views.message(m, now())), nextCursor: rows.length > limit ? String(page.at(-1)?.seq) : null };
+      const after = qs.cursor ? Cursor.decode(qs.cursor, QueueApi.#isMessageCursor).seq : 0;
+      const rows = s.store.list(name, { state: qs.state, after, limit: limit + 1 }, now());
+      const { items, nextCursor } = Page.of(rows, limit, (last) => ({ seq: last.seq }));
+      return { items: items.map((m) => Views.message(m, now())), nextCursor };
     });
 
     api.get('/queues/:name/messages/:id', { ...read, schema: { params: Schemas.messageParams } }, async (request) => ({ message: Views.message(s.message(q(request), mid(request)), now()) }));
@@ -256,5 +258,14 @@ export class QueueApi {
         '',
       ].join('\n');
     });
+  }
+
+  /**
+   * Shape of the message list's opaque cursor: `{ seq }` of the last message on the page.
+   * @param {Record<string, unknown>} p
+   * @returns {p is { seq: number }}
+   */
+  static #isMessageCursor(p) {
+    return Number.isSafeInteger(p.seq) && /** @type {number} */ (p.seq) > 0;
   }
 }

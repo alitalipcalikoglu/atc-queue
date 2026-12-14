@@ -58,6 +58,16 @@ test('API: produce, pull, ack, nack, extend, browse, dead letters, redrive, purg
   res = await app.inject({ method: 'POST', url: '/v1/queues/jobs/messages/batch', headers: w, payload: { messages: [{ body: 2 }, { body: 3, delaySec: 3600 }] } });
   assert.equal(json(res).items.length, 2);
   assert.equal(json(await app.inject({ url: '/v1/queues/jobs/messages?state=delayed', headers: w })).items[0].body, 3);
+  // Paging and regression: the message cursor is the core opaque cursor; garbage, wrong-shape and the old `seq` form are 400 INVALID_CURSOR.
+  const p1 = json(await app.inject({ url: '/v1/queues/jobs/messages?limit=2', headers: w }));
+  assert.equal(p1.items.length, 2);
+  const p2 = json(await app.inject({ url: `/v1/queues/jobs/messages?limit=2&cursor=${p1.nextCursor}`, headers: w }));
+  assert.deepEqual([p2.items.length, p2.nextCursor], [1, null]);
+  assert.equal(new Set([...p1.items, ...p2.items].map((/** @type {any} */ m) => m.id)).size, 3);
+  for (const bad of ['1', 'garbage', Buffer.from('{"seq":0}').toString('base64url'), Buffer.from('{"id":"x"}').toString('base64url')]) {
+    const r = await app.inject({ url: `/v1/queues/jobs/messages?cursor=${encodeURIComponent(bad)}`, headers: w });
+    assert.deepEqual([r.statusCode, json(r).error.code], [400, 'INVALID_CURSOR'], bad);
+  }
   res = await app.inject({ method: 'POST', url: '/v1/queues/jobs/pull', headers: w, payload: { max: 5 } });
   const leased = json(res).messages;
   assert.deepEqual(leased.map((/** @type {any} */ m) => m.body), [{ n: 1 }, 2]);

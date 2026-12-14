@@ -239,14 +239,14 @@ paths:
       parameters:
         - { name: state, in: query, schema: { type: string, enum: [ready, delayed, leased, dead] } }
         - { name: limit, in: query, schema: { type: string, pattern: "^([1-9]|[1-9][0-9]|1[0-9][0-9]|200)$" }, description: Default 50, max 200. }
-        - { name: cursor, in: query, schema: { type: string, pattern: "^[0-9]{1,15}$" } }
+        - { name: cursor, in: query, description: "Opaque `nextCursor` from the previous page; anything else is `400 INVALID_CURSOR`.", schema: { type: string, minLength: 1, maxLength: 512 } }
       responses:
         "200":
           description: One page.
           content:
             application/json:
-              schema: { type: object, required: [items, nextCursor], properties: { items: { type: array, items: { $ref: "#/components/schemas/Message" } }, nextCursor: { type: [string, "null"] } } }
-        "400": { $ref: "#/components/responses/BadRequest" }
+              schema: { type: object, required: [items, nextCursor], properties: { items: { type: array, items: { $ref: "#/components/schemas/Message" } }, nextCursor: { type: [string, "null"], description: Opaque cursor for the next page, or null on the last page. } } }
+        "400": { description: "`VALIDATION_FAILED` (malformed query) or `INVALID_CURSOR` (a `cursor` this list did not issue).", content: { application/json: { schema: { $ref: "#/components/schemas/ErrorEnvelope" } } } }
         "401": { $ref: "#/components/responses/Unauthorized" }
         "403": { $ref: "#/components/responses/Forbidden" }
         "404": { $ref: "#/components/responses/NotFound" }
