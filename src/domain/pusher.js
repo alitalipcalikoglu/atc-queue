@@ -124,7 +124,7 @@ export class Pusher {
       const left = Math.floor(timeoutMs - (performance.now() - lookupStarted));
       if (left <= 0) throw new NetGuardError('TIMEOUT', `push target: the address lookup used the ${timeoutMs} ms budget`, { retryable: true, statusCode: 504 });
       const secret = this.box.open(/** @type {string} */ (q.push_secret));
-      await this.send(target, body, {
+      await this.#send(target, body, {
         'content-type': 'application/json',
         'content-length': String(Buffer.byteLength(body)),
         'user-agent': Pusher.USER_AGENT,
@@ -132,7 +132,7 @@ export class Pusher {
         'x-queue-message-id': m.id,
         'x-queue-attempt': String(m.attempts),
         [Pusher.SIGNATURE_HEADER]: Signer.sign(body, Math.floor(this.service.now() / 1000), [secret], { method: 'POST', path: `${target.url.pathname}${target.url.search}` }),
-      }, left);
+      }, left, timeoutMs);
     } catch (err) {
       this.duration.observe(q.name, Math.max(0, this.service.now() - started) / 1000);
       this.counters.failed++;
@@ -147,6 +147,20 @@ export class Pusher {
     this.duration.observe(q.name, Math.max(0, this.service.now() - started) / 1000);
     this.counters.delivered++;
     this.#settle(() => this.service.ack(q.name, m.id, token));
+  }
+
+  /**
+   * The request runs on what the address lookup left of the budget; a timeout names the queue's own.
+   * @param {import('@atc-web/atc-service-core/http').VettedTarget} target @param {string} body
+   * @param {Record<string, string>} headers @param {number} left @param {number} timeoutMs
+   */
+  async #send(target, body, headers, left, timeoutMs) {
+    try {
+      return await this.send(target, body, headers, left);
+    } catch (err) {
+      if (err instanceof CallError && err.code === 'TIMEOUT') throw new CallError(`push target timed out after ${timeoutMs}ms`, { retryable: true, code: 'TIMEOUT' });
+      throw err;
+    }
   }
 
   /** The lease may be gone (queue purged or deleted meanwhile); that is not an error here. @param {() => unknown} fn */

@@ -200,3 +200,23 @@ test('push: a DNS lookup that outlives the push timeout nacks with TIMEOUT at th
   assert.equal(receiver.seen.length, 0);
   await app.close();
 });
+
+test('push: a timeout after the address lookup reports the queue\'s own budget, not what the lookup left of it', async () => {
+  const slow = createServer((_req, res) => { setTimeout(() => res.writeHead(200).end(), 2000); });
+  await new Promise((r) => slow.listen(0, '127.0.0.1', () => r(null)));
+  const lookup = () => new Promise((r) => setTimeout(() => r([{ address: '127.0.0.1', family: 4 }]), 30));
+  const { app, pusher, service } = await system({ PUSH_TIMEOUT_MS: '500', PUSH_ALLOWED_HOSTS: 'workers.internal' }, lookup);
+  try {
+    const url = `http://workers.internal:${/** @type {import('node:net').AddressInfo} */ (slow.address()).port}/hook`;
+    await app.inject({ method: 'PUT', url: '/v1/queues/slowrx', headers: bearer(ADMIN_KEY), payload: { maxAttempts: 1, push: { url, secret: SECRET } } });
+    const sent = (await app.inject({ method: 'POST', url: '/v1/queues/slowrx/messages', headers: bearer(RW_KEY), payload: { body: 1 } })).json().message;
+    pusher.start();
+    await until(() => service.message('slowrx', sent.id).state === 'dead');
+    assert.match(String(service.message('slowrx', sent.id).last_error), /^push target timed out after 500ms$/);
+  } finally {
+    await pusher.stop();
+    await app.close();
+    slow.closeAllConnections();
+    slow.close();
+  }
+});
