@@ -38,12 +38,14 @@ export class PushGuard {
   }
 
   /**
-   * Resolve and vet a push URL for one delivery.
+   * Resolve and vet a push URL for one delivery. `signal` bounds the DNS lookup (core `NetGuard`:
+   * `TIMEOUT` when an `AbortSignal.timeout` fires first).
    * @param {string} rawUrl
+   * @param {{ signal?: AbortSignal }} [opts]
    * @returns {Promise<import('@atc-web/atc-service-core/http').VettedTarget>}
    */
-  async resolve(rawUrl) {
-    const target = await this.inner.resolve(rawUrl);
+  async resolve(rawUrl, { signal } = {}) {
+    const target = await this.inner.resolve(rawUrl, { signal });
     const host = target.url.hostname.replace(/^\[|\]$/g, '').toLowerCase();
     if (PushGuard.isLinkLocalOrMetadata(target.address) || PushGuard.isLinkLocalOrMetadata(host)) {
       throw new NetGuardError('PRIVATE_ADDRESS', `push target "${host}" resolves to a link-local or metadata address (${target.address})`);

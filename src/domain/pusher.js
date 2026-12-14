@@ -1,4 +1,4 @@
-import { CallError, HttpCaller, Signer } from '@atc-web/atc-service-core/http';
+import { CallError, HttpCaller, NetGuardError, Signer } from '@atc-web/atc-service-core/http';
 import { Histogram } from '../metrics/histogram.js';
 import { QueueError } from './errors.js';
 import { QueueService } from './queue-service.js';
@@ -116,7 +116,13 @@ export class Pusher {
     const started = this.service.now();
     this.lag.observe(q.name, Math.max(0, started - Number(m.available_at)) / 1000);
     try {
-      const target = await this.guard.resolve(/** @type {string} */ (q.push_url));
+      // One budget for the delivery: the address lookup races it and its time is taken from the request,
+      // so a hanging resolver cannot hold the lease (timeout + 5 s) past its end.
+      const timeoutMs = QueueService.pushTimeoutMs(q, this.options.timeoutMs);
+      const lookupStarted = performance.now();
+      const target = await this.guard.resolve(/** @type {string} */ (q.push_url), { signal: AbortSignal.timeout(timeoutMs) });
+      const left = Math.floor(timeoutMs - (performance.now() - lookupStarted));
+      if (left <= 0) throw new NetGuardError('TIMEOUT', `push target: the address lookup used the ${timeoutMs} ms budget`, { retryable: true, statusCode: 504 });
       const secret = this.box.open(/** @type {string} */ (q.push_secret));
       await this.send(target, body, {
         'content-type': 'application/json',
@@ -126,7 +132,7 @@ export class Pusher {
         'x-queue-message-id': m.id,
         'x-queue-attempt': String(m.attempts),
         [Pusher.SIGNATURE_HEADER]: Signer.sign(body, Math.floor(this.service.now() / 1000), [secret], { method: 'POST', path: `${target.url.pathname}${target.url.search}` }),
-      }, QueueService.pushTimeoutMs(q, this.options.timeoutMs));
+      }, left);
     } catch (err) {
       this.duration.observe(q.name, Math.max(0, this.service.now() - started) / 1000);
       this.counters.failed++;

@@ -73,7 +73,7 @@ Producing, consuming with a worker loop, retries and dead letters, scoped keys: 
 | `TRUST_PROXY`, `TLS_CERT_PATH`, `TLS_KEY_PATH`, `LOG_LEVEL` | | As in every service |
 | `PUSH_SECRETS_KEY` | empty | 64 hex chars; turns push delivery on and encrypts the per-queue signing secrets |
 | `PUSH_ALLOW_HTTP`, `PUSH_ALLOW_PRIVATE`, `PUSH_ALLOWED_HOSTS` | `false`, `false`, empty | Push targets: allow plain http; allow private/loopback addresses (startup fails unless `PUSH_ALLOWED_HOSTS` is set); restrict to these hosts (and subdomains). Link-local and metadata addresses are always refused |
-| `PUSH_TIMEOUT_MS`, `PUSH_INTERVAL_MS` | `10000`, `500` | Per delivery unless the queue sets `push.timeoutMs`; how often push queues are scanned (an enqueue also starts delivery at once) |
+| `PUSH_TIMEOUT_MS`, `PUSH_INTERVAL_MS` | `10000`, `500` | Per delivery, address lookup included, unless the queue sets `push.timeoutMs`; how often push queues are scanned (an enqueue also starts delivery at once) |
 | `PUSH_MAX_TIMEOUT_MS` | `PUSH_TIMEOUT_MS` | Largest `push.timeoutMs` a queue may set (never below `PUSH_TIMEOUT_MS`, at most 120 000); the shutdown budget is sized from it |
 | `WEBHOOK_OUT_URL`, `WEBHOOK_OUT_API_KEY`, `WEBHOOK_OUT_TIMEOUT_MS` | empty, empty, `5000` | Publish events to atc-webhook-out (URL and key both or neither; a `publish` key) |
 | `AUDIT_URL`, `AUDIT_API_KEY` | empty | Forward audit events (both or neither) |

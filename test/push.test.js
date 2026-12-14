@@ -33,12 +33,13 @@ before(async () => {
 });
 after(() => { server.closeAllConnections(); server.close(); });
 
-async function system(env = {}) {
+/** @param {Record<string, string>} [env] @param {any} [lookup] DNS stub for the push guard. */
+async function system(env = {}, lookup = undefined) {
   const config = Config.fromEnv(testEnv({ PUSH_SECRETS_KEY: KEY_HEX, PUSH_ALLOW_HTTP: 'true', PUSH_ALLOW_PRIVATE: 'true', PUSH_ALLOWED_HOSTS: '127.0.0.1', PUSH_TIMEOUT_MS: '2000', ...env }));
   const db = new Database(':memory:');
   const store = new QueueStore(db);
   const p = /** @type {import('../src/types.js').PushConfig} */ (config.push);
-  const push = { guard: new PushGuard({ allowHttp: p.allowHttp, allowPrivate: p.allowPrivate, allowedHosts: p.allowedHosts }), box: new SecretBox(p.secretsKey) };
+  const push = { guard: new PushGuard({ allowHttp: p.allowHttp, allowPrivate: p.allowPrivate, allowedHosts: p.allowedHosts, lookup }), box: new SecretBox(p.secretsKey) };
   const service = new QueueService({ db, store, limits: config.limits, push });
   const pusher = new Pusher({ service, guard: push.guard, box: push.box, options: { timeoutMs: p.timeoutMs, intervalMs: 50 }, log: { warn: () => {}, error: () => {} } });
   const app = await new QueueApi({ config, service, db, version: '0.0.0', pusher }).build();
@@ -177,4 +178,25 @@ test('push: a database error after the call is logged, not an unhandled rejectio
     await pusher.stop();
     await app.close();
   }
+});
+
+test('push: a DNS lookup that outlives the push timeout nacks with TIMEOUT at the deadline and sends nothing', async () => {
+  receiver.seen = [];
+  receiver.status = 200;
+  const lookup = () => new Promise((r) => setTimeout(() => r([{ address: '127.0.0.1', family: 4 }]), 1500));
+  const { app, pusher, service } = await system({ PUSH_TIMEOUT_MS: '500', PUSH_ALLOWED_HOSTS: 'workers.internal' }, lookup);
+  const url = receiver.url.replace('127.0.0.1', 'workers.internal');
+  const put = await app.inject({ method: 'PUT', url: '/v1/queues/slowdns', headers: bearer(ADMIN_KEY), payload: { maxAttempts: 1, push: { url, secret: SECRET } } });
+  assert.equal(put.statusCode, 201, put.body);
+  const sent = (await app.inject({ method: 'POST', url: '/v1/queues/slowdns/messages', headers: bearer(RW_KEY), payload: { body: 1 } })).json().message;
+  const started = performance.now();
+  pusher.start();
+  await until(() => service.message('slowdns', sent.id).state === 'dead');
+  const took = performance.now() - started;
+  assert.ok(took >= 450 && took < 1400, `failed at the 500 ms budget, took ${Math.round(took)} ms`);
+  assert.match(String(service.message('slowdns', sent.id).last_error), /deadline passed|address lookup used/);
+  await pusher.stop();
+  await new Promise((r) => setTimeout(r, 1200)); // the lookup answers now; nothing may follow it
+  assert.equal(receiver.seen.length, 0);
+  await app.close();
 });

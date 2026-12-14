@@ -46,8 +46,9 @@ curl -X PUT "$QUEUE/v1/queues/thumbnails" -H "Authorization: Bearer $ADMIN" -H '
   seconds (defaults 5 s and 900 s). Omit to keep, `null` to go back to the queue's pull settings. A
   message that uses up these attempts is dead-lettered like any other.
 - `timeoutMs`: per delivery, instead of `PUSH_TIMEOUT_MS`, at most `PUSH_MAX_TIMEOUT_MS` (defaults to
-  `PUSH_TIMEOUT_MS`; raise it in the environment first, `400 INVALID_ARGUMENT` above it). The lease
-  of a pushed message always outlives the timeout by 5 s.
+  `PUSH_TIMEOUT_MS`; raise it in the environment first, `400 INVALID_ARGUMENT` above it). The timeout
+  covers the address lookup, the connect and the answer together, and the lease of a pushed message
+  always outlives it by 5 s, so a slow DNS resolver can never let the same message go out twice.
 
 `/metrics` shows how the receiver behaves: `queue_push_duration_seconds{queue}` (request to answer or
 failure) and `queue_push_lag_seconds{queue}` (a message becoming due to its push starting), both
@@ -87,7 +88,7 @@ function verify(secret, method, pathWithQuery, rawBody, header, toleranceSec = 3
 // Fastify: verify(secret, req.method, req.url, req.rawBody, req.headers['x-queue-signature'])
 ```
 
-Answer `2xx` when done: the message is acked and deleted. Any other status, a connection error or no answer within `PUSH_TIMEOUT_MS` counts as a failed delivery: the message comes back after the queue's backoff and is dead-lettered after `maxAttempts`, with the reason (`HTTP 500: …`) in `lastError`.
+Answer `2xx` when done: the message is acked and deleted. Any other status, a connection error or no answer within `PUSH_TIMEOUT_MS` (address lookup included; a resolver that never answers fails the delivery at that deadline and nothing is sent) counts as a failed delivery: the message comes back after the queue's backoff and is dead-lettered after `maxAttempts`, with the reason (`HTTP 500: …`) in `lastError`.
 
 ## Watch it
 
