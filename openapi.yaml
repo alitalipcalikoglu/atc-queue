@@ -191,7 +191,8 @@ paths:
         - $ref: '#/components/parameters/IdempotencyKeyHeader'
       summary: Move dead letters back to ready, or dead-lettered messages back to their origin queue (admin)
       description: >-
-        Attempts are reset. Pass `ids` for some, or `all` for every dead letter of the queue. With `back: true` the queue is
+        Attempts are reset and the TTL is dropped (`expiresAt` becomes null), so a message redriven after its deadline is
+        delivered. Pass `ids` for some, or `all` for every dead letter of the queue. With `back: true` the queue is
         treated as a dead-letter queue: its ready messages that carry `meta.origin` are moved back to the queue they came from
         (same id, `meta.origin` becomes `meta.redrivenFrom`); a message whose origin queue no longer exists stays. The count
         covers only what moved.

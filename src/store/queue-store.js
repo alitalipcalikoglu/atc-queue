@@ -53,8 +53,9 @@ export class QueueStore {
       moveToDlq: db.prepare("UPDATE messages SET queue = ?, state = 'ready', attempts = 0, available_at = ?, lease_token = NULL, lease_until = NULL, dead_at = NULL, dedupe_key = NULL, expires_at = NULL, meta = ? WHERE seq = ?"),
       originCandidates: db.prepare(`SELECT ${M} FROM messages WHERE queue = ? AND state = 'ready' AND meta IS NOT NULL AND json_extract(meta, '$.origin') IS NOT NULL ORDER BY seq`),
       moveBack: db.prepare("UPDATE messages SET queue = ?, state = 'ready', attempts = 0, available_at = ?, last_error = NULL, meta = ? WHERE seq = ? AND state = 'ready'"),
-      redriveOne: db.prepare("UPDATE messages SET state = 'ready', attempts = 0, available_at = ?, dead_at = NULL, last_error = NULL WHERE queue = ? AND id = ? AND state = 'dead'"),
-      redriveAll: db.prepare("UPDATE messages SET state = 'ready', attempts = 0, available_at = ?, dead_at = NULL, last_error = NULL WHERE queue = ? AND state = 'dead'"),
+      // The TTL is dropped: with a passed one still set, the next sweep would remove what was just sent back to work.
+      redriveOne: db.prepare("UPDATE messages SET state = 'ready', attempts = 0, available_at = ?, dead_at = NULL, last_error = NULL, expires_at = NULL WHERE queue = ? AND id = ? AND state = 'dead'"),
+      redriveAll: db.prepare("UPDATE messages SET state = 'ready', attempts = 0, available_at = ?, dead_at = NULL, last_error = NULL, expires_at = NULL WHERE queue = ? AND state = 'dead'"),
       deleteMessage: db.prepare("DELETE FROM messages WHERE queue = ? AND id = ? AND state <> 'leased'"),
       purgeState: db.prepare('DELETE FROM messages WHERE queue = ? AND state = ?'),
       purgeAll: db.prepare('DELETE FROM messages WHERE queue = ?'),

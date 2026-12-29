@@ -12,7 +12,7 @@ qadmin -X POST $QUEUE/v1/queues/emails/redrive -d '{ "all": true }'             
 qadmin -X POST $QUEUE/v1/queues/emails/redrive -d '{ "ids": ["msg_a...", "msg_b..."] }'
 ```
 
-Redriven messages are ready at once with `attempts` reset to 0.
+Redriven messages are ready at once with `attempts` reset to 0 and no TTL (`expiresAt: null`), so one whose deadline has passed is delivered too. Delete the ones that are pointless by now instead of redriving `all`.
 
 To keep dead messages out of the working queue altogether, give it a `deadLetterQueue`: see [Dead-letter queues](dead-letter-queues.md).
 

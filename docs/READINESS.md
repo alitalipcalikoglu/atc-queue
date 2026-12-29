@@ -43,7 +43,7 @@ Long-poll ≤ `MAX_WAIT_SEC`; an idle poll peeks with a read-only query every 20
 
 ## Retry policy
 For consumers: nack or lease expiry → backoff `base * 2^(attempts-1)` ≤ max; dead after
-`maxAttempts`. The service itself makes no outbound calls besides audit.
+`maxAttempts`. A redrive resets the attempts and drops the TTL. The service itself makes no outbound calls besides audit.
 
 ## Idempotency
 Enqueue with a `dedupeKey` is idempotent while the message exists. Enqueue, batch enqueue, purge

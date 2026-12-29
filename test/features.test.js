@@ -256,3 +256,23 @@ test('Security: a queue-scoped admin cannot route dead letters into, or redrive 
   assert.deepEqual(json(res), { redriven: 1, skipped: 0 });
   assert.equal(store.get('other', m.id)?.state, 'ready');
 });
+
+test('redrive drops the TTL: a message redriven after its deadline is delivered instead of being swept away', async (t) => {
+  const clock = manualClock();
+  const { app, service, store } = await buildApp(undefined, {}, clock.now);
+  t.after(() => app.close());
+  await app.inject({ method: 'PUT', url: '/v1/queues/jobs', headers: H, payload: { maxAttempts: 1, defaultTtlSec: 60 } });
+  /** @type {string[]} */ const ids = [];
+  for (const body of ['one', 'two', 'three']) ids.push(json(await app.inject({ method: 'POST', url: '/v1/queues/jobs/messages', headers: W, payload: { body } })).message.id);
+  for (const m of json(await app.inject({ method: 'POST', url: '/v1/queues/jobs/pull', headers: W, payload: { max: 10 } })).messages) await app.inject({ method: 'POST', url: `/v1/queues/jobs/messages/${m.id}/nack`, headers: W, payload: { leaseToken: m.leaseToken } });
+  clock.advance(3_600_000);
+  assert.equal(service.maintain().ttlExpired, 0, 'dead messages do not follow the TTL');
+  assert.equal(json(await app.inject({ method: 'POST', url: '/v1/queues/jobs/redrive', headers: H, payload: { ids: [ids[0]] } })).redriven, 1);
+  assert.equal(service.maintain().ttlExpired, 0);
+  assert.equal(json(await app.inject({ method: 'POST', url: '/v1/queues/jobs/redrive', headers: H, payload: { all: true } })).redriven, 2);
+  assert.equal(service.maintain().ttlExpired, 0);
+  assert.equal(store.counters('jobs').ttl_expired ?? 0, 0);
+  const back = json(await app.inject({ method: 'POST', url: '/v1/queues/jobs/pull', headers: W, payload: { max: 10 } })).messages;
+  assert.deepEqual(back.map((/** @type {any} */ m) => [m.id, m.attempts]).sort(), ids.map((id) => [id, 1]).sort());
+  assert.equal(json(await app.inject({ url: `/v1/queues/jobs/messages/${ids[0]}`, headers: H })).message.expiresAt, null);
+});
