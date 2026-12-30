@@ -60,6 +60,11 @@ expire (at-least-once holds).
 (database), `queue_process_uptime_seconds`. Scoped keys see only their queues.
 
 ## Logging / tracing
+
+Request lines name the route (`req.url` is its pattern, with generated ids filled in), never the URL: no query string,
+address, search term or token. Error texts lose credentials, path and query of URLs, e-mail addresses and quoted JSON
+input (service-core `LogFields`).
+
 Fastify request logs with request id and trace context, `authorization` redacted; message bodies
 never logged.
 
