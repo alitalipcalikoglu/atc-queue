@@ -70,7 +70,8 @@ Producing, consuming with a worker loop, retries and dead letters, scoped keys: 
 | `MAX_QUEUES` | `500` | |
 | `DEAD_RETENTION_DAYS`, `REAP_MS` | `14`, `1000` | Dead-letter expiry; lease reaper interval |
 | `DB_PATH`, `DB_BACKUP_DIR`, `BODY_LIMIT`, `RATE_LIMIT_MAX` | `./data/queue.db`, –, `MAX_BATCH` x message + 64 KiB (≥ 1 MiB), `6000` | A full batch of the largest messages fits, so an oversized message is `413 MESSAGE_TOO_LARGE`, not a bare 413 |
-| `TRUST_PROXY`, `TLS_CERT_PATH`, `TLS_KEY_PATH`, `LOG_LEVEL` | | As in every service |
+| `TRUST_PROXY_HOPS` | `0` | Reverse proxies in front of this service that append to `X-Forwarded-For`; behind atc-gateway `1` plus the gateway's own `TRUST_PROXY_HOPS`. The former `TRUST_PROXY` is refused at startup |
+| `TLS_CERT_PATH`, `TLS_KEY_PATH`, `LOG_LEVEL` | | As in every service |
 | `PUSH_SECRETS_KEY` | empty | 64 hex chars; turns push delivery on and encrypts the per-queue signing secrets |
 | `PUSH_ALLOW_HTTP`, `PUSH_ALLOW_PRIVATE`, `PUSH_ALLOWED_HOSTS` | `false`, `false`, empty | Push targets: allow plain http; allow private/loopback addresses (startup fails unless `PUSH_ALLOWED_HOSTS` is set); restrict to these hosts (and subdomains). Link-local and metadata addresses are always refused |
 | `PUSH_TIMEOUT_MS`, `PUSH_INTERVAL_MS` | `10000`, `500` | Per delivery, address lookup included, unless the queue sets `push.timeoutMs`; how often push queues are scanned (an enqueue also starts delivery at once) |
