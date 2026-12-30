@@ -1,8 +1,7 @@
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { after, before, test } from 'node:test';
-import { Signer } from '@atc-web/atc-service-core/http';
-import { PushGuard } from '../src/net/push-guard.js';
+import { NetGuard, Signer } from '@atc-web/atc-service-core/http';
 import { SecretBox } from '@atc-web/atc-service-core/secrets';
 import { Config } from '../src/config.js';
 import { Database } from '../src/db.js';
@@ -39,7 +38,7 @@ async function system(env = {}, lookup = undefined) {
   const db = new Database(':memory:');
   const store = new QueueStore(db);
   const p = /** @type {import('../src/types.js').PushConfig} */ (config.push);
-  const push = { guard: new PushGuard({ allowHttp: p.allowHttp, allowPrivate: p.allowPrivate, allowedHosts: p.allowedHosts, lookup }), box: new SecretBox(p.secretsKey) };
+  const push = { guard: new NetGuard({ allowHttp: p.allowHttp, allowPrivate: p.allowPrivate, allowedHosts: p.allowedHosts, lookup }), box: new SecretBox(p.secretsKey) };
   const service = new QueueService({ db, store, limits: config.limits, push });
   const pusher = new Pusher({ service, guard: push.guard, box: push.box, options: { timeoutMs: p.timeoutMs, intervalMs: 50 }, log: { warn: () => {}, error: () => {} } });
   const app = await new QueueApi({ config, service, db, version: '0.0.0', pusher }).build();
@@ -59,18 +58,26 @@ test('config: push is off without PUSH_SECRETS_KEY; the key must be 32 bytes hex
   assert.deepEqual(Config.fromEnv(testEnv({ PUSH_SECRETS_KEY: KEY_HEX, PUSH_ALLOW_PRIVATE: 'true', PUSH_ALLOWED_HOSTS: 'Workers.Internal' })).push?.allowedHosts, ['workers.internal']);
 });
 
-test('PushGuard: allowlist after DNS, link-local and metadata always refused', async () => {
+test('push guard: allowlist after DNS, link-local and metadata always refused', async () => {
   /** @param {string} address */
-  const dns = (address) => async () => [{ address, family: address.includes(':') ? 6 : 4 }];
+  const dns = (address) => /** @type {any} */ (async () => [{ address, family: address.includes(':') ? 6 : 4 }]);
   const open = { allowHttp: true, allowPrivate: true, allowedHosts: ['workers.internal'] };
-  assert.equal((await new PushGuard({ ...open, lookup: dns('10.0.0.5') }).resolve('http://workers.internal/hook')).address, '10.0.0.5', 'listed host on a private address');
-  await assert.rejects(new PushGuard({ ...open, lookup: dns('10.0.0.5') }).resolve('http://other.internal/hook'), /not in TARGET_ALLOWED_HOSTS|PUSH_ALLOWED_HOSTS/);
-  await assert.rejects(new PushGuard({ ...open, lookup: dns('169.254.169.254') }).resolve('http://workers.internal/x'), /link-local or metadata/, 'a listed name that resolves to metadata');
-  await assert.rejects(new PushGuard({ ...open, lookup: dns('169.254.10.1') }).resolve('http://workers.internal/x'), /link-local/);
-  await assert.rejects(new PushGuard({ ...open, lookup: dns('fe80::1') }).resolve('http://workers.internal/x'), /link-local/);
-  await assert.rejects(new PushGuard({ ...open, allowedHosts: ['169.254.169.254'] }).resolve('http://169.254.169.254/latest/meta-data'), /link-local or metadata/, 'even when listed');
-  await assert.rejects(new PushGuard({ allowHttp: false, allowPrivate: false, allowedHosts: [], lookup: dns('10.0.0.5') }).resolve('https://example.com/x'), /non-public/, 'private addresses without PUSH_ALLOW_PRIVATE');
-  assert.equal((await new PushGuard({ allowHttp: false, allowPrivate: false, allowedHosts: [], lookup: dns('93.184.216.34') }).resolve('https://example.com/x')).address, '93.184.216.34');
+  assert.equal((await new NetGuard({ ...open, lookup: dns('10.0.0.5') }).resolve('http://workers.internal/hook')).address, '10.0.0.5', 'listed host on a private address');
+  await assert.rejects(new NetGuard({ ...open, lookup: dns('10.0.0.5') }).resolve('http://other.internal/hook'), /not in TARGET_ALLOWED_HOSTS/);
+  await assert.rejects(new NetGuard({ ...open, lookup: dns('169.254.169.254') }).resolve('http://workers.internal/x'), /link-local or metadata/, 'a listed name that resolves to metadata');
+  await assert.rejects(new NetGuard({ ...open, lookup: dns('169.254.10.1') }).resolve('http://workers.internal/x'), /link-local/);
+  await assert.rejects(new NetGuard({ ...open, lookup: dns('fe80::1') }).resolve('http://workers.internal/x'), /link-local/);
+  await assert.rejects(new NetGuard({ ...open, allowedHosts: ['169.254.169.254'] }).resolve('http://169.254.169.254/latest/meta-data'), /link-local or metadata/, 'even when listed');
+  for (const metadata of ['169.254.170.2', '100.100.100.200', 'fd00:ec2::254', '::ffff:169.254.169.254']) await assert.rejects(new NetGuard({ ...open, lookup: dns(metadata) }).resolve('http://workers.internal/x'), /link-local or metadata/, metadata);
+  await assert.rejects(new NetGuard({ allowHttp: false, allowPrivate: false, allowedHosts: [], lookup: dns('10.0.0.5') }).resolve('https://example.com/x'), /non-public/, 'private addresses without PUSH_ALLOW_PRIVATE');
+  assert.equal((await new NetGuard({ allowHttp: false, allowPrivate: false, allowedHosts: [], lookup: dns('93.184.216.34') }).resolve('https://example.com/x')).address, '93.184.216.34');
+});
+
+test('push: a queue cannot be saved with a link-local or metadata target, even a listed one', async (t) => {
+  const { app } = await system({ PUSH_ALLOW_PRIVATE: 'true', PUSH_ALLOWED_HOSTS: '169.254.169.254' });
+  t.after(() => app.close());
+  const res = await app.inject({ method: 'PUT', url: '/v1/queues/jobs', headers: bearer(ADMIN_KEY), payload: { push: { url: 'http://169.254.169.254/latest', secret: SECRET } } });
+  assert.deepEqual([res.statusCode, res.json().error.code], [400, 'INVALID_PUSH_URL']);
 });
 
 test('push: due messages are POSTed signed, 2xx acks, pulls are refused, secret never shown', async () => {

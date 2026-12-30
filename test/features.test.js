@@ -1,13 +1,13 @@
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { test } from 'node:test';
+import { NetGuard } from '@atc-web/atc-service-core/http';
 import { SecretBox } from '@atc-web/atc-service-core/secrets';
 import { Config } from '../src/config.js';
 import { Database } from '../src/db.js';
 import { Pusher } from '../src/domain/pusher.js';
 import { QueueService } from '../src/domain/queue-service.js';
 import { QueueApi } from '../src/http/queue-api.js';
-import { PushGuard } from '../src/net/push-guard.js';
 import { QueueStore } from '../src/store/queue-store.js';
 import { ADMIN_KEY, READ_KEY, RW_KEY, SCOPED_ADMIN_KEY, bearer, buildApp, manualClock, testEnv } from './helpers.js';
 
@@ -191,7 +191,7 @@ test('push: a queue retry policy and timeout of its own; histograms on /metrics;
   const p = /** @type {import('../src/types.js').PushConfig} */ (config.push);
   const db = new Database(':memory:');
   const store = new QueueStore(db);
-  const push = { guard: new PushGuard({ allowHttp: true, allowPrivate: true, allowedHosts: ['127.0.0.1'] }), box: new SecretBox(p.secretsKey) };
+  const push = { guard: new NetGuard({ allowHttp: true, allowPrivate: true, allowedHosts: ['127.0.0.1'] }), box: new SecretBox(p.secretsKey) };
   const service = new QueueService({ db, store, limits: config.limits, push });
   service.pushMaxTimeoutMs = p.maxTimeoutMs;
   const pusher = new Pusher({ service, guard: push.guard, box: push.box, options: { timeoutMs: p.timeoutMs, intervalMs: 50 }, log: { warn: () => {}, error: () => {} } });
