@@ -1,6 +1,6 @@
 import { ApiKeyAuth as CoreApiKeyAuth } from '@atc-web/atc-service-core/auth';
 import { ConfigError, EnvReader, parseApiKeys, parseAudit, parseTrustedProxies } from '@atc-web/atc-service-core/config';
-import { EventPublisher } from './events/event-publisher.js';
+import { WebhookOutClient } from '@atc-web/atc-service-core/events';
 
 /** @typedef {import('./types.js').ApiKey} ApiKey */
 /** @typedef {import('./types.js').KeyRole} KeyRole */
@@ -59,7 +59,7 @@ export class Config {
       tls: certPath ? { certPath, keyPath } : null,
       audit: parseAudit(r),
       auditDrainMs: r.duration('AUDIT_DRAIN_MS', 5_000, { min: 0, max: 60_000 }),
-      webhookOut: EventPublisher.parseEnv(r, ConfigError),
+      webhookOut: WebhookOutClient.parseEnv(r),
       // A batch of the largest messages must fit, plus JSON overhead, so that an oversized message is
       // answered with MESSAGE_TOO_LARGE rather than a bare 413 from the body parser.
       bodyLimit: r.integer('BODY_LIMIT', Math.max(1_048_576, maxMessageBytes * maxBatch + 65_536), { min: 16_384 }),

@@ -1,4 +1,4 @@
-import { CallError, HttpCaller, NetGuardError, Signer } from '@atc-web/atc-service-core/http';
+import { OutboundCall, Signer } from '@atc-web/atc-service-core/http';
 import { Histogram } from '../metrics/histogram.js';
 import { QueueError } from './errors.js';
 import { QueueService } from './queue-service.js';
@@ -29,15 +29,15 @@ export class Pusher {
    * @param {import('@atc-web/atc-service-core/secrets').SecretBox} deps.box
    * @param {{ timeoutMs: number, intervalMs: number }} deps.options
    * @param {{ warn: (obj: object, msg: string) => void, error: (obj: object, msg: string) => void }} deps.log
-   * @param {(target: import('@atc-web/atc-service-core/http').VettedTarget, body: string, headers: Record<string, string>, timeoutMs: number) => Promise<unknown>} [deps.send]  For tests.
+   * @param {import('@atc-web/atc-service-core/http').Transport} [deps.transport]  For tests.
    */
-  constructor({ service, guard, box, options, log, send = (t, body, headers, ms) => HttpCaller.send(t, 'POST', headers, body, ms, 'push target') }) {
+  constructor({ service, guard, box, options, log, transport }) {
     this.service = service;
     this.guard = guard;
     this.box = box;
     this.options = options;
     this.log = log;
-    this.send = send;
+    this.transport = transport;
     /** @type {Map<string, number>} deliveries in flight per queue */
     this.inFlight = new Map();
     /** @type {Set<Promise<void>>} */
@@ -128,27 +128,26 @@ export class Pusher {
     const started = this.service.now();
     this.lag.observe(q.name, Math.max(0, started - Number(m.available_at)) / 1000);
     try {
-      // One budget for the delivery: the address lookup races it and its time is taken from the request,
-      // so a hanging resolver cannot hold the lease (timeout + 5 s) past its end.
-      const timeoutMs = QueueService.pushTimeoutMs(q, this.options.timeoutMs);
-      const lookupStarted = performance.now();
-      const target = await this.guard.resolve(/** @type {string} */ (q.push_url), { signal: AbortSignal.timeout(timeoutMs) });
-      const left = Math.floor(timeoutMs - (performance.now() - lookupStarted));
-      if (left <= 0) throw new NetGuardError('TIMEOUT', `push target: the address lookup used the ${timeoutMs} ms budget`, { retryable: true, statusCode: 504 });
-      const secret = this.box.open(/** @type {string} */ (q.push_secret));
-      await this.#send(target, body, {
-        'content-type': 'application/json',
-        'content-length': String(Buffer.byteLength(body)),
-        'user-agent': Pusher.USER_AGENT,
-        'x-queue-name': q.name,
-        'x-queue-message-id': m.id,
-        'x-queue-attempt': String(m.attempts),
-        [Pusher.SIGNATURE_HEADER]: Signer.sign(body, Math.floor(this.service.now() / 1000), [secret], { method: 'POST', path: `${target.url.pathname}${target.url.search}` }),
-      }, left, timeoutMs);
+      // One budget for the delivery, address lookup included, so a hanging resolver cannot hold the lease
+      // (timeout + 5 s) past its end.
+      const call = new OutboundCall({ timeoutMs: QueueService.pushTimeoutMs(q, this.options.timeoutMs), label: 'push target' });
+      await call.send(this.guard, /** @type {string} */ (q.push_url), {
+        body,
+        transport: this.transport,
+        headers: (target) => ({
+          'content-type': 'application/json',
+          'content-length': String(Buffer.byteLength(body)),
+          'user-agent': Pusher.USER_AGENT,
+          'x-queue-name': q.name,
+          'x-queue-message-id': m.id,
+          'x-queue-attempt': String(m.attempts),
+          [Pusher.SIGNATURE_HEADER]: Signer.sign(body, Math.floor(this.service.now() / 1000), [this.box.open(/** @type {string} */ (q.push_secret))], { method: 'POST', path: `${target.url.pathname}${target.url.search}` }),
+        }),
+      });
     } catch (err) {
       this.duration.observe(q.name, Math.max(0, this.service.now() - started) / 1000);
       this.counters.failed++;
-      const e = /** @type {CallError & { code?: string }} */ (err);
+      const e = /** @type {import('@atc-web/atc-service-core/http').CallError} */ (err);
       const reason = (e.httpStatus ? `HTTP ${e.httpStatus}: ` : '') + (e.message ?? String(err));
       this.log.warn({ queue: q.name, messageId: m.id, attempt: m.attempts, err: reason }, 'push delivery failed');
       this.#settle(() => this.service.nack(q.name, m.id, token, { error: reason }));
@@ -159,20 +158,6 @@ export class Pusher {
     this.duration.observe(q.name, Math.max(0, this.service.now() - started) / 1000);
     this.counters.delivered++;
     this.#settle(() => this.service.ack(q.name, m.id, token));
-  }
-
-  /**
-   * The request runs on what the address lookup left of the budget; a timeout names the queue's own.
-   * @param {import('@atc-web/atc-service-core/http').VettedTarget} target @param {string} body
-   * @param {Record<string, string>} headers @param {number} left @param {number} timeoutMs
-   */
-  async #send(target, body, headers, left, timeoutMs) {
-    try {
-      return await this.send(target, body, headers, left);
-    } catch (err) {
-      if (err instanceof CallError && err.code === 'TIMEOUT') throw new CallError(`push target timed out after ${timeoutMs}ms`, { retryable: true, code: 'TIMEOUT' });
-      throw err;
-    }
   }
 
   /** The lease may be gone (queue purged or deleted meanwhile); that is not an error here. @param {() => unknown} fn */

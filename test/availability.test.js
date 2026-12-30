@@ -23,7 +23,7 @@ function withPusher() {
   const pusher = new Pusher({
     service: t.service, guard, box, options: { timeoutMs: 1000, intervalMs: 3_600_000 },
     log: { warn: () => {}, error: (_o, msg) => { errors.push(msg); } },
-    send: async (_target, body) => { sent.push(JSON.parse(body).body); },
+    transport: async (_target, _method, _headers, body) => { sent.push(JSON.parse(body).body); },
   });
   t.service.putQueue('dead-push', { push: { url: 'http://127.0.0.1:9/hook', secret: 's'.repeat(40) } }, 'ops');
   return { ...t, clock, pusher, sent, errors };

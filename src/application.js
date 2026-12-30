@@ -1,12 +1,12 @@
 import { Config } from './config.js';
 import { AuditClient } from '@atc-web/atc-service-core/audit';
+import { EventPublisher } from '@atc-web/atc-service-core/events';
 import { Lifecycle } from '@atc-web/atc-service-core/lifecycle';
 import { readServiceVersion } from '@atc-web/atc-service-core/fastify';
 import { Database } from './db.js';
 import { QueueService } from './domain/queue-service.js';
 import { QueueApi } from './http/queue-api.js';
 import { QueueStore } from './store/queue-store.js';
-import { EventPublisher } from './events/event-publisher.js';
 import { NetGuard } from '@atc-web/atc-service-core/http';
 import { SecretBox } from '@atc-web/atc-service-core/secrets';
 import { Pusher } from './domain/pusher.js';

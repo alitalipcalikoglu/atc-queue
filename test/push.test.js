@@ -201,7 +201,7 @@ test('push: a DNS lookup that outlives the push timeout nacks with TIMEOUT at th
   await until(() => service.message('slowdns', sent.id).state === 'dead');
   const took = performance.now() - started;
   assert.ok(took >= 450 && took < 1400, `failed at the 500 ms budget, took ${Math.round(took)} ms`);
-  assert.match(String(service.message('slowdns', sent.id).last_error), /deadline passed|address lookup used/);
+  assert.match(String(service.message('slowdns', sent.id).last_error), /^push target timed out after 500ms resolving the address$/);
   await pusher.stop();
   await new Promise((r) => setTimeout(r, 1200)); // the lookup answers now; nothing may follow it
   assert.equal(receiver.seen.length, 0);

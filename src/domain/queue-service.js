@@ -1,5 +1,5 @@
 import { EventEmitter } from 'node:events';
-import { EventPublisher } from '../events/event-publisher.js';
+import { EventPublisher } from '@atc-web/atc-service-core/events';
 import { QueueError } from './errors.js';
 import { QueueStore } from '../store/queue-store.js';
 
@@ -28,7 +28,7 @@ export class QueueService {
    * @param {import('../db.js').Database} deps.db
    * @param {QueueStore} deps.store
    * @param {import('../types.js').Limits} deps.limits
-   * @param {import('../events/event-publisher.js').EventPublisher} [deps.publisher]
+   * @param {import('@atc-web/atc-service-core/events').EventPublisher} [deps.publisher]
    * @param {{ guard: import('@atc-web/atc-service-core/http').NetGuard, box: import('@atc-web/atc-service-core/secrets').SecretBox }|null} [deps.push]  Push delivery; null = off.
    * @param {() => number} [deps.now]
    */
