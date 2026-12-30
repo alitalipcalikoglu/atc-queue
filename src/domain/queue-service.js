@@ -45,12 +45,40 @@ export class QueueService {
     this.stopping = new AbortController();
     /** Emits the queue name when messages arrive, so a long-poll in this process does not wait out its poll interval. */
     this.wake = new EventEmitter().setMaxListeners(0);
-    /** Emits `queue` with the queue name after every enqueue (push delivery listens). */
+    /** Emits `queue` with the queue name after the commit that made messages due there (push delivery listens). */
     this.enqueued = new EventEmitter();
     /** Messages moved into a dead-letter queue since the last maintenance run, per origin queue (for `ops.queue.dead_letter`). @type {Map<string, number>} */
     this.dlqMoved = new Map();
+    /** What the open transaction does once it is committed. @type {(() => void)[]} */
+    this.afterCommit = [];
     /** Largest `push.timeoutMs` a queue may set; set by the composition root from `PUSH_MAX_TIMEOUT_MS`. */
     this.pushMaxTimeoutMs = 120_000;
+  }
+
+  /**
+   * A transaction whose announcements ({@link #arrived}, `dlqMoved`) wait for the commit: a listener
+   * opens transactions of its own (the pusher leases what arrived), and nobody may hear of a message
+   * that is rolled back.
+   * @template T @param {() => T} fn @returns {T}
+   */
+  #commit(fn) {
+    /** @type {T} */
+    let out;
+    try {
+      out = this.db.transaction(fn);
+    } catch (err) {
+      this.afterCommit = [];
+      throw err;
+    }
+    const effects = this.afterCommit;
+    this.afterCommit = [];
+    for (const effect of effects) effect();
+    return out;
+  }
+
+  /** Messages became due in `queue`: wake its long-polls and the pusher, after the commit. @param {string} queue */
+  #arrived(queue) {
+    this.afterCommit.push(() => { this.wake.emit(queue); this.enqueued.emit('queue', queue); });
   }
 
   /** @param {string} name @returns {QueueRow} */
@@ -179,23 +207,24 @@ export class QueueService {
       if (Buffer.byteLength(body) > this.limits.maxMessageBytes) throw new QueueError('MESSAGE_TOO_LARGE', `message body exceeds MAX_MESSAGE_BYTES (${this.limits.maxMessageBytes})`);
       return { ...m, body };
     });
-    const out = this.db.transaction(() => {
+    return this.#commit(() => {
       const q = this.queue(queue);
       const depth = this.store.depth(queue);
       if (depth + items.length > this.limits.maxQueueDepth) throw new QueueError('QUEUE_FULL', `queue "${queue}" would exceed MAX_QUEUE_DEPTH (${this.limits.maxQueueDepth})`, { depth, limit: this.limits.maxQueueDepth });
       if (q.max_depth > 0 && depth + items.length > q.max_depth) throw new QueueError('QUEUE_FULL', `queue "${queue}" would exceed its maxDepth (${q.max_depth})`, { depth, limit: Number(q.max_depth) });
       const now = this.now();
+      this.#arrived(queue);
       return encoded.map((m) => {
         const delaySec = m.delaySec ?? 0;
         const ttlSec = m.ttlSec ?? Number(q.default_ttl_sec);
         if (ttlSec > 0 && ttlSec <= delaySec) throw new QueueError('INVALID_ARGUMENT', `ttlSec (${ttlSec}) must be greater than delaySec (${delaySec}); the message would expire before it is due`);
+        // The holder of the key may be past its TTL with the sweep still to come: answering it would drop the new message.
+        const stale = m.dedupeKey ? this.store.expiredDuplicate(queue, m.dedupeKey, now) : undefined;
+        if (stale) this.#expire(stale, now);
         const { row, deduplicated } = this.store.insert({ queue, body: m.body, priority: m.priority ?? 0, dedupeKey: m.dedupeKey ?? null, availableAt: now + delaySec * 1000, expiresAt: ttlSec > 0 ? now + ttlSec * 1000 : null, by: actor }, now);
         return { message: row, deduplicated };
       });
     });
-    this.wake.emit(queue);
-    this.enqueued.emit('queue', queue);
-    return out;
   }
 
   /**
@@ -212,11 +241,13 @@ export class QueueService {
     const deadline = this.now() + Math.min(waitSec, this.limits.maxWaitSec) * 1000;
     const leaseMs = (visibilitySec ?? q.visibility_sec) * 1000;
     for (;;) {
+      // Nobody is left to receive what would be leased here.
+      if (signal?.aborted) return [];
       const current = this.queue(queue);
       // Peek without the write lock first: N idle consumers polling an empty queue must not queue up for it.
       const got = current.paused || !this.store.hasDue(queue, this.now()) ? [] : this.db.transaction(() => this.store.claim(queue, this.now(), max, leaseMs));
       if (got.length) { this.store.bump(queue, 'delivered', got.length); return got; }
-      if (this.now() >= deadline || signal?.aborted || this.stopping.signal.aborted) return [];
+      if (this.now() >= deadline || this.stopping.signal.aborted) return [];
       await this.#idle(queue, AbortSignal.any([this.stopping.signal, ...(signal ? [signal] : [])]));
     }
   }
@@ -302,7 +333,7 @@ export class QueueService {
    * @returns {'retry'|'dead'}
    */
   nack(queue, id, token, o) {
-    return this.db.transaction(() => this.#nack(queue, id, token, o));
+    return this.#commit(() => this.#nack(queue, id, token, o));
   }
 
   /** The nack itself, for callers already inside a transaction (the database allows no nesting). @type {QueueService['nack']} */
@@ -334,7 +365,7 @@ export class QueueService {
    * @returns {{ outcome: 'retry'|'dead', message: MessageRow }}
    */
   nackOne(queue, id, token, o) {
-    return this.db.transaction(() => {
+    return this.#commit(() => {
       const outcome = this.#nack(queue, id, token, o);
       const dlq = this.queue(queue).dead_letter_queue;
       const message = this.store.get(queue, id) ?? (dlq ? this.store.get(dlq, id) : undefined);
@@ -351,15 +382,29 @@ export class QueueService {
    */
   #dead(q, m, reason, now) {
     this.store.bump(q.name, 'dead', 1);
+    this.#moveToDlq(q, m, reason, now);
+  }
+
+  /**
+   * Move a message into the queue's dead-letter queue; false when there is none or it is full.
+   * @param {QueueRow} q @param {MessageRow} m @param {MessageOrigin['reason']} reason @param {number} now
+   */
+  #moveToDlq(q, m, reason, now) {
     const target = q.dead_letter_queue ? this.store.queue(q.dead_letter_queue) : undefined;
     if (!target) return false;
     const depth = this.store.depth(target.name);
     if (depth + 1 > this.limits.maxQueueDepth || (target.max_depth > 0 && depth + 1 > target.max_depth)) return false;
     this.store.moveToDlq(m, target.name, { queue: q.name, attempts: Number(m.attempts), lastError: m.last_error, reason, at: new Date(now).toISOString() }, now);
-    this.dlqMoved.set(q.name, (this.dlqMoved.get(q.name) ?? 0) + 1);
-    this.wake.emit(target.name);
-    this.enqueued.emit('queue', target.name);
+    this.afterCommit.push(() => { this.dlqMoved.set(q.name, (this.dlqMoved.get(q.name) ?? 0) + 1); });
+    this.#arrived(target.name);
     return true;
+  }
+
+  /** A ready message whose TTL passed: to the dead-letter queue (reason `expired`), else removed. @param {MessageRow} m @param {number} now */
+  #expire(m, now) {
+    const q = this.store.queue(m.queue);
+    this.store.bump(m.queue, 'ttl_expired', 1);
+    if (!q || !this.#moveToDlq(q, m, 'expired', now)) this.store.deleteSeq(m.seq);
   }
 
   /** @param {string} queue @param {string} id */
@@ -396,8 +441,14 @@ export class QueueService {
   redrive(queue, ids, { back = false, allowed = null } = {}) {
     this.queue(queue);
     const now = this.now();
-    if (!back) return this.db.transaction(() => ({ redriven: this.store.redrive(queue, ids, now), skipped: 0 }));
-    return this.db.transaction(() => {
+    if (!back) {
+      return this.#commit(() => {
+        const redriven = this.store.redrive(queue, ids, now);
+        if (redriven) this.#arrived(queue);
+        return { redriven, skipped: 0 };
+      });
+    }
+    return this.#commit(() => {
       const wanted = ids === null ? null : new Set(ids);
       let n = 0;
       let skipped = 0;
@@ -409,7 +460,7 @@ export class QueueService {
         if (!origin || !this.store.queue(origin.queue) || (allowed !== null && !allowed.includes(origin.queue))) { skipped++; continue; }
         if (this.store.moveBack(m, origin.queue, now)) { n++; this.store.bump(origin.queue, 'redriven', 1); woken.add(origin.queue); }
       }
-      for (const name of woken) { this.wake.emit(name); this.enqueued.emit('queue', name); }
+      for (const name of woken) this.#arrived(name);
       return { redriven: n, skipped };
     });
   }
@@ -429,7 +480,7 @@ export class QueueService {
     const leases = this.reclaim(now);
     const ttl = this.sweepExpired(now);
     const expired = this.store.purgeDead(now - this.limits.deadRetentionDays * 86_400_000);
-    this.#announceDead(now, expired);
+    this.#announceDead(expired);
     return { ...leases, ttlExpired: ttl, expired };
   }
 
@@ -439,7 +490,7 @@ export class QueueService {
    * @param {number} now
    */
   reclaim(now) {
-    return this.db.transaction(() => {
+    return this.#commit(() => {
       let retried = 0;
       let buried = 0;
       for (const m of this.store.expiredLeases(now)) {
@@ -467,42 +518,27 @@ export class QueueService {
    * @param {number} now
    */
   sweepExpired(now) {
-    return this.db.transaction(() => {
-      let n = 0;
-      for (const m of this.store.expiredMessages(now)) {
-        const q = this.store.queue(m.queue);
-        this.store.bump(m.queue, 'ttl_expired', 1);
-        const target = q?.dead_letter_queue ? this.store.queue(q.dead_letter_queue) : undefined;
-        const depth = target ? this.store.depth(target.name) : 0;
-        if (q && target && depth + 1 <= this.limits.maxQueueDepth && (target.max_depth === 0 || depth + 1 <= target.max_depth)) {
-          this.store.moveToDlq(m, target.name, { queue: q.name, attempts: Number(m.attempts), lastError: m.last_error, reason: 'expired', at: new Date(now).toISOString() }, now);
-          this.dlqMoved.set(q.name, (this.dlqMoved.get(q.name) ?? 0) + 1);
-          this.wake.emit(target.name);
-          this.enqueued.emit('queue', target.name);
-        } else {
-          this.store.deleteSeq(m.seq);
-        }
-        n++;
-      }
-      return n;
+    return this.#commit(() => {
+      const expired = this.store.expiredMessages(now);
+      for (const m of expired) this.#expire(m, now);
+      return expired.length;
     });
   }
 
   /**
    * `ops.queue.dead_letter` per queue whose dead-letter count grew since the last run (one event per queue per run, however many
    * messages died), and `ops.queue.dead_expired` when retention removed dead letters.
-   * @param {number} now @param {number} expired
+   * @param {number} expired
    */
-  #announceDead(now, expired) {
+  #announceDead(expired) {
     const seen = this.deadSeen;
-    const next = new Map();
+    const next = this.store.deadCounts();
     const moved = this.dlqMoved;
     this.dlqMoved = new Map();
-    for (const [queue, s] of this.store.summary(now)) {
-      next.set(queue, s.dead);
+    for (const [queue, dead] of next) {
       // In-place dead letters that appeared since the last run, plus messages moved to a dead-letter queue meanwhile.
-      const grew = s.dead - (seen?.get(queue) ?? (seen ? 0 : s.dead)) + (seen ? (moved.get(queue) ?? 0) : 0);
-      if (grew > 0) this.publisher.publish('ops.queue.dead_letter', { queue, count: grew, dead: s.dead });
+      const grew = dead - (seen?.get(queue) ?? (seen ? 0 : dead)) + (seen ? (moved.get(queue) ?? 0) : 0);
+      if (grew > 0) this.publisher.publish('ops.queue.dead_letter', { queue, count: grew, dead });
     }
     this.deadSeen = next;
     if (expired > 0) this.publisher.publish('ops.queue.dead_expired', { removed: expired, retentionDays: this.limits.deadRetentionDays });

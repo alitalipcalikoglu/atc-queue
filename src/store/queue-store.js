@@ -35,9 +35,11 @@ export class QueueStore {
       insert: db.prepare(`INSERT INTO messages (id, queue, body, priority, dedupe_key, state, attempts, available_at, enqueued_by, enqueued_at, expires_at) VALUES (?, ?, ?, ?, ?, 'ready', 0, ?, ?, ?, ?)`),
       byDedupe: db.prepare(`SELECT ${M} FROM messages WHERE queue = ? AND dedupe_key = ?`),
       get: db.prepare(`SELECT ${M} FROM messages WHERE queue = ? AND id = ?`),
-      depth: db.prepare('SELECT COUNT(*) AS n FROM messages WHERE queue = ?'),
-      hasDue: db.prepare(`SELECT 1 AS x FROM messages WHERE queue = ? AND state = 'ready' AND available_at <= ? LIMIT 1`),
-      due: db.prepare(`SELECT ${M} FROM messages WHERE queue = ? AND state = 'ready' AND available_at <= ? ORDER BY priority DESC, available_at, seq LIMIT ?`),
+      depth: db.prepare('SELECT COALESCE(SUM(n), 0) AS n FROM message_counts WHERE queue = ?'),
+      counts: db.prepare('SELECT queue, state, n FROM message_counts'),
+      // A message past its TTL is never handed out, even when the sweep has not removed it yet.
+      hasDue: db.prepare(`SELECT 1 AS x FROM messages INDEXED BY messages_due WHERE queue = ?1 AND state = 'ready' AND available_at <= ?2 AND (expires_at IS NULL OR expires_at > ?2) LIMIT 1`),
+      due: db.prepare(`SELECT ${M} FROM messages WHERE queue = ?1 AND state = 'ready' AND available_at <= ?2 AND (expires_at IS NULL OR expires_at > ?2) ORDER BY priority DESC, available_at, seq LIMIT ?3`),
       lease: db.prepare("UPDATE messages SET state = 'leased', attempts = attempts + 1, lease_token = ?, lease_until = ? WHERE seq = ? AND state = 'ready'"),
       ack: db.prepare(`DELETE FROM messages ${fenced}`),
       extend: db.prepare(`UPDATE messages SET lease_until = ? ${fenced}`),
@@ -59,13 +61,12 @@ export class QueueStore {
       deleteMessage: db.prepare("DELETE FROM messages WHERE queue = ? AND id = ? AND state <> 'leased'"),
       purgeState: db.prepare('DELETE FROM messages WHERE queue = ? AND state = ?'),
       purgeAll: db.prepare('DELETE FROM messages WHERE queue = ?'),
-      purgeDead: db.prepare("DELETE FROM messages WHERE state = 'dead' AND dead_at < ?"),
+      purgeDead: db.prepare("DELETE FROM messages INDEXED BY messages_dead WHERE state = 'dead' AND dead_at < ?"),
       bump: db.prepare('INSERT INTO counters (queue, name, value) VALUES (?, ?, ?) ON CONFLICT(queue, name) DO UPDATE SET value = value + excluded.value'),
       counters: db.prepare('SELECT name, value FROM counters WHERE queue = ?'),
       allCounters: db.prepare('SELECT queue, name, value FROM counters'),
-      states: db.prepare("SELECT queue, CASE WHEN state = 'ready' AND available_at > ? THEN 'delayed' ELSE state END AS s, COUNT(*) AS n FROM messages GROUP BY queue, s"),
-      depths: db.prepare('SELECT queue, COUNT(*) AS n FROM messages GROUP BY queue'),
-      oldestReady: db.prepare("SELECT queue, MIN(available_at) AS t FROM messages WHERE state = 'ready' AND available_at <= ? GROUP BY queue"),
+      delayed: db.prepare("SELECT COUNT(*) AS n FROM messages INDEXED BY messages_due WHERE queue = ? AND state = 'ready' AND available_at > ?"),
+      oldestReady: db.prepare("SELECT MIN(available_at) AS t FROM messages INDEXED BY messages_due WHERE queue = ? AND state = 'ready' AND available_at <= ?"),
     };
   }
 
@@ -94,10 +95,11 @@ export class QueueStore {
   queueCount() { return Number(/** @type {{ n: number }} */ (this.stmt.queueCount.get()).n); }
   /** @param {string} name */
   deleteQueue(name) { return Number(this.stmt.deleteQueue.run(name).changes) === 1; }
-  /** @param {string} queue */
+  /** Messages in the queue, every state. @param {string} queue */
   depth(queue) { return Number(/** @type {{ n: number }} */ (this.stmt.depth.get(queue)).n); }
 
   /**
+   * A dedupe key already in the queue answers that message; the caller removes one past its TTL first (see `expiredDuplicate`).
    * @param {{ queue: string, body: string, priority: number, dedupeKey: string|null, availableAt: number, expiresAt: number|null, by: string }} m
    * @param {number} now
    * @returns {{ row: MessageRow, deduplicated: boolean }}
@@ -115,6 +117,12 @@ export class QueueStore {
 
   /** @param {string} queue @param {string} id @returns {MessageRow|undefined} */
   get(queue, id) { return /** @type {MessageRow|undefined} */ (this.stmt.get.get(queue, id)); }
+
+  /** The message holding this dedupe key, when its TTL has passed and only the sweep is still to come. @param {string} queue @param {string} key @param {number} now @returns {MessageRow|undefined} */
+  expiredDuplicate(queue, key, now) {
+    const m = /** @type {MessageRow|undefined} */ (this.stmt.byDedupe.get(queue, key));
+    return m && m.state === 'ready' && m.expires_at !== null && m.expires_at <= now ? m : undefined;
+  }
 
   /** Read-only peek: is anything ready to lease? Takes no write lock, so idle long-polls stay cheap. @param {string} queue @param {number} now */
   hasDue(queue, now) { return this.stmt.hasDue.get(queue, now) !== undefined; }
@@ -178,8 +186,15 @@ export class QueueStore {
     return Number(this.stmt.moveBack.run(origin, now, JSON.stringify({ ...rest, redrivenFrom: m.queue }), m.seq).changes) === 1;
   }
 
-  /** Messages (any state) per queue. @returns {Map<string, number>} */
-  depths() { return new Map(/** @type {{ queue: string, n: number }[]} */ (this.stmt.depths.all()).map((r) => [r.queue, Number(r.n)])); }
+  /** Dead letters per queue, every queue listed. @returns {Map<string, number>} */
+  deadCounts() {
+    const out = new Map(this.queues().map((q) => [q.name, 0]));
+    for (const r of this.#counts()) if (r.state === 'dead') out.set(r.queue, Number(r.n));
+    return out;
+  }
+
+  /** @returns {{ queue: string, state: 'ready'|'leased'|'dead', n: number }[]} */
+  #counts() { return /** @type {any} */ (this.stmt.counts.all()); }
 
   /** Exponential backoff after `attempts` deliveries. @param {number} attempts @param {number} baseSec @param {number} maxSec */
   static backoffMs(attempts, baseSec, maxSec) {
@@ -238,8 +253,16 @@ export class QueueStore {
   summary(now) {
     /** @type {Map<string, { ready: number, delayed: number, leased: number, dead: number, oldestReadyMs: number|null, counters: Record<string, number> }>} */
     const out = new Map(this.queues().map((q) => [q.name, { ready: 0, delayed: 0, leased: 0, dead: 0, oldestReadyMs: null, counters: {} }]));
-    for (const r of /** @type {{ queue: string, s: 'ready'|'delayed'|'leased'|'dead', n: number }[]} */ (this.stmt.states.all(now))) { const q = out.get(r.queue); if (q) q[r.s] = Number(r.n); }
-    for (const r of /** @type {{ queue: string, t: number }[]} */ (this.stmt.oldestReady.all(now))) { const q = out.get(r.queue); if (q) q.oldestReadyMs = now - Number(r.t); }
+    for (const r of this.#counts()) {
+      const q = out.get(r.queue);
+      if (!q) continue;
+      q[r.state] = Number(r.n);
+      if (r.state !== 'ready' || q.ready === 0) continue;
+      q.delayed = Number(/** @type {{ n: number }} */ (this.stmt.delayed.get(r.queue, now)).n);
+      q.ready -= q.delayed;
+      const oldest = /** @type {{ t: number|null }} */ (this.stmt.oldestReady.get(r.queue, now)).t;
+      if (oldest !== null) q.oldestReadyMs = now - Number(oldest);
+    }
     for (const r of /** @type {{ queue: string, name: string, value: number }[]} */ (this.stmt.allCounters.all())) { const q = out.get(r.queue); if (q) q.counters[r.name] = Number(r.value); }
     return out;
   }

@@ -16,8 +16,8 @@ addresses refused regardless. Nothing else.
 ## Persistence
 SQLite at `DB_PATH` (`./data/queue.db`; Docker `/data/queue.db`), WAL. Tables: `queues`, `messages`
 (indexes for due order, lease expiry and the per-queue unique `dedupe_key`), `counters` (lifetime
-events per queue). Acked messages are deleted; dead letters expire after `DEAD_RETENTION_DAYS`.
-3 migrations by `user_version` (v1 base schema, v2 push delivery columns on `queues`, v3 TTL/dead-letter-queue/depth/push-policy columns on `queues` and `expires_at`/`meta` on `messages` with the partial `messages_expires` index), snapshot before upgrading, no down migrations.
+events per queue), `message_counts` (messages per queue and state, so depth limits and maintenance do not count the queue). Acked messages are deleted; dead letters expire after `DEAD_RETENTION_DAYS`.
+4 migrations by `user_version` (v1 base schema, v2 push delivery columns on `queues`, v3 TTL/dead-letter-queue/depth/push-policy columns on `queues` and `expires_at`/`meta` on `messages` with the partial `messages_expires` index, v4 `message_counts`, kept by triggers, and the partial indexes `messages_due` and `messages_dead`), snapshot before upgrading, no down migrations.
 
 ## Health / readiness
 `/health` no I/O. `/ready` database ping cached 10 s; a failure answers `503 { status: 'unavailable', error: 'a dependency is not ready' }` and logs the cause (never returned: the route needs no credentials).
@@ -39,7 +39,7 @@ leases expire on the next start.
 `MAX_QUEUES` 500, `BODY_LIMIT` `MAX_BATCH` x message size + 64 KiB (≥ 1 MiB), `RATE_LIMIT_MAX` 6 000/min per key.
 
 ## Timeouts
-Long-poll ≤ `MAX_WAIT_SEC`; an idle poll peeks with a read-only query every 200 ms (no write lock) and an enqueue in the same process wakes it at once; ends when the client disconnects.
+Long-poll ≤ `MAX_WAIT_SEC`; an idle poll peeks with a read-only query every 200 ms (no write lock) and an enqueue in the same process wakes it at once; ends when the client disconnects, without leasing anything for it.
 
 ## Retry policy
 For consumers: nack or lease expiry → backoff `base * 2^(attempts-1)` ≤ max; dead after

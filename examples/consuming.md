@@ -9,7 +9,7 @@ qcurl -X POST $QUEUE/v1/queues/emails/pull -d '{ "max": 10, "waitSec": 20 }'
   "leaseToken": "3c5d...", "leaseUntil": "2026-10-14T09:01:00.000Z" } ] }
 ```
 
-A pull leases up to `max` due messages (highest priority, then oldest). With `waitSec` it long-polls until a message arrives or the time is up (at most `MAX_WAIT_SEC`, 20 s), so idle workers do not hammer the service. Every delivery counts as an attempt.
+A pull leases up to `max` due messages (highest priority, then oldest). With `waitSec` it long-polls until a message arrives or the time is up (at most `MAX_WAIT_SEC`, 20 s), so idle workers do not hammer the service. A worker that disconnects while waiting gets nothing leased in its name. Every delivery counts as an attempt.
 
 ```bash
 qcurl -X POST $QUEUE/v1/queues/emails/messages/msg_mv8.../ack    -d '{ "leaseToken": "3c5d..." }'                    # 204: done, deleted

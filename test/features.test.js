@@ -15,9 +15,9 @@ const json = (/** @type {import('light-my-request').Response} */ r) => JSON.pars
 const H = { ...bearer(ADMIN_KEY) };
 const W = { ...bearer(RW_KEY) };
 
-test('migration 3: policy columns on queues and messages with safe defaults; schema version 3', () => {
+test('migration 3: policy columns on queues and messages with safe defaults', () => {
   const db = new Database(':memory:');
-  assert.equal(db.schemaVersion, 3);
+  assert.equal(db.schemaVersion, Database.MIGRATIONS.length);
   const q = Object.fromEntries(/** @type {{ name: string, dflt_value: string|null, notnull: number }[]} */ (db.prepare('PRAGMA table_info(queues)').all()).map((c) => [c.name, c]));
   assert.deepEqual([q.default_ttl_sec.dflt_value, q.max_depth.dflt_value, q.dead_letter_queue.notnull, q.push_retry.notnull, q.push_timeout_ms.notnull], ['0', '0', 0, 0, 0]);
   const m = Object.fromEntries(/** @type {{ name: string, notnull: number }[]} */ (db.prepare('PRAGMA table_info(messages)').all()).map((c) => [c.name, c]));

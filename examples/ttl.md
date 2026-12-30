@@ -19,6 +19,7 @@ qcurl -X POST $QUEUE/v1/queues/notifications/messages -d '{ "body": "keep", "ttl
 
 ## What happens at expiry
 
+- From `expiresAt` on, a message is no longer pulled or pushed, also in the moment before the sweep.
 - A `ready` or `delayed` message past `expiresAt` is deleted by the sweep, counted in the queue's
   `ttl_expired` counter and in `/metrics` as `queue_expired_total{queue}`.
 - When the queue has a [dead-letter queue](dead-letter-queues.md), the message is moved there instead,

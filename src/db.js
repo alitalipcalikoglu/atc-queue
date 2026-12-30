@@ -69,5 +69,29 @@ export class Database extends CoreDatabase {
     ALTER TABLE messages ADD COLUMN meta TEXT;
     CREATE INDEX messages_expires ON messages (expires_at) WHERE expires_at IS NOT NULL;
     `,
+    `
+    -- Messages per queue and state, kept by triggers in the same transaction as the message itself, so the
+    -- depth limits and the maintenance run read a few rows instead of counting the queue.
+    CREATE TABLE message_counts (
+      queue TEXT NOT NULL REFERENCES queues(name) ON DELETE CASCADE,
+      state TEXT NOT NULL,
+      n     INTEGER NOT NULL,
+      PRIMARY KEY (queue, state)
+    ) WITHOUT ROWID;
+    INSERT INTO message_counts (queue, state, n) SELECT queue, state, COUNT(*) FROM messages GROUP BY queue, state;
+    CREATE TRIGGER messages_count_insert AFTER INSERT ON messages BEGIN
+      INSERT INTO message_counts (queue, state, n) VALUES (NEW.queue, NEW.state, 1) ON CONFLICT (queue, state) DO UPDATE SET n = n + 1;
+    END;
+    CREATE TRIGGER messages_count_delete AFTER DELETE ON messages BEGIN
+      UPDATE message_counts SET n = n - 1 WHERE queue = OLD.queue AND state = OLD.state;
+    END;
+    CREATE TRIGGER messages_count_move AFTER UPDATE OF queue, state ON messages WHEN NEW.queue <> OLD.queue OR NEW.state <> OLD.state BEGIN
+      UPDATE message_counts SET n = n - 1 WHERE queue = OLD.queue AND state = OLD.state;
+      INSERT INTO message_counts (queue, state, n) VALUES (NEW.queue, NEW.state, 1) ON CONFLICT (queue, state) DO UPDATE SET n = n + 1;
+    END;
+    -- "Is anything due?" and "what is delayed?" without walking every waiting message; dead letters by age for retention.
+    CREATE INDEX messages_due ON messages (queue, available_at) WHERE state = 'ready';
+    CREATE INDEX messages_dead ON messages (dead_at) WHERE state = 'dead';
+    `,
   ];
 }

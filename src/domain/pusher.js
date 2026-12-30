@@ -50,7 +50,15 @@ export class Pusher {
     this.duration = new Histogram('queue_push_duration_seconds', 'Seconds a push delivery took (request start to answer or failure), by queue.', 'queue', Pusher.DURATION_BUCKETS);
     /** Seconds between a message becoming due and its push starting, per queue. */
     this.lag = new Histogram('queue_push_lag_seconds', 'Seconds between a message becoming due and its push delivery starting, by queue.', 'queue', Pusher.LAG_BUCKETS);
-    this.onWake = (/** @type {string} */ queue) => { const q = this.service.store.queue(queue); if (q?.push_url && !q.paused) this.#fill(q); };
+    /** Runs inside the call that brought the message, which is committed by now: a failure here must not fail that call. */
+    this.onWake = (/** @type {string} */ queue) => {
+      try {
+        const q = this.service.store.queue(queue);
+        if (q?.push_url && !q.paused) this.#fill(q);
+      } catch (err) {
+        this.log.error({ queue, err }, 'push could not start on arrival; the next scan retries');
+      }
+    };
   }
 
   start() {
@@ -73,7 +81,11 @@ export class Pusher {
   /** One scan over every push queue. */
   tick() {
     if (this.stopped) return;
-    for (const q of this.service.store.pushQueues()) this.#fill(q);
+    try {
+      for (const q of this.service.store.pushQueues()) this.#fill(q);
+    } catch (err) {
+      this.log.error({ err }, 'push scan failed; the next one retries');
+    }
   }
 
   /** @param {QueueRow} q */

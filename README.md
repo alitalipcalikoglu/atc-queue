@@ -20,7 +20,7 @@ Tests and type check: `npm test`, `npm run typecheck`.
 
 - **Queue**: name, `visibilitySec` (default lease), `maxAttempts`, `backoffBaseSec`/`backoffMaxSec`, `paused`; since 1.38 `defaultTtlSec` (0 = never), `deadLetterQueue` (another queue, or null), `maxDepth` (0 = only `MAX_QUEUE_DEPTH`).
 - **Message**: JSON body, `priority`, optional `delaySec`, `dedupeKey` and `ttlSec` (`expiresAt`; the queue's `defaultTtlSec` when omitted). States: `ready` (due), `delayed` (ready, not yet due), `leased`, `dead`.
-- **TTL**: the maintenance sweep removes a ready message past `expiresAt` (counter `ttl_expired`, metric `queue_expired_total`), or moves it to the dead-letter queue with reason `expired`. A leased message is left to its consumer and expires on the next sweep after it comes back.
+- **TTL**: the maintenance sweep removes a ready message past `expiresAt` (counter `ttl_expired`, metric `queue_expired_total`), or moves it to the dead-letter queue with reason `expired`. Between its expiry and the sweep it is not delivered any more, and its dedupe key is free. A leased message is left to its consumer and expires on the next sweep after it comes back.
 - **Depth**: enqueue beyond the queue's `maxDepth` or the server's `MAX_QUEUE_DEPTH` is `429 QUEUE_FULL` with `details.depth`/`details.limit`; `queue_depth{queue}` is the gauge.
 - **Batch ack/nack**: `POST /v1/queues/:name/messages/ack` and `…/nack` take up to 100 `{ id, leaseToken }` receipts and answer one result per receipt (`ok`, or `code: LEASE_LOST | MESSAGE_NOT_FOUND`; nack adds `outcome`); more is `413 BATCH_TOO_LARGE`.
 - **Pull** leases due messages (priority, then oldest) for `visibilitySec`; every delivery is an attempt. **Ack** deletes; **nack** makes it visible after `delaySec` or the backoff, or dead when attempts are used up (or `dead: true`); **extend** moves the lease end. An expired lease counts as a failed delivery.
@@ -70,7 +70,7 @@ Producing, consuming with a worker loop, retries and dead letters, scoped keys: 
 | `MAX_QUEUES` | `500` | |
 | `DEAD_RETENTION_DAYS`, `REAP_MS` | `14`, `1000` | Dead-letter expiry; lease reaper interval |
 | `DB_PATH`, `DB_BACKUP_DIR`, `BODY_LIMIT`, `RATE_LIMIT_MAX` | `./data/queue.db`, –, `MAX_BATCH` x message + 64 KiB (≥ 1 MiB), `6000` | A full batch of the largest messages fits, so an oversized message is `413 MESSAGE_TOO_LARGE`, not a bare 413 |
-| `TRUST_PROXY_HOPS` | `0` | Reverse proxies in front of this service that append to `X-Forwarded-For`; behind atc-gateway `1` plus the gateway's own `TRUST_PROXY_HOPS`. The former `TRUST_PROXY` is refused at startup |
+| `TRUSTED_PROXIES` | empty | Reverse proxies whose `X-Forwarded-*` headers count: addresses and CIDR ranges, comma separated, no host names. Behind atc-gateway the address it connects from (`127.0.0.1,::1` on one host, the container's fixed address in a Compose network); never a range clients connect from. The headers of any other peer are ignored. An unusable entry, or a leftover `TRUST_PROXY` or `TRUST_PROXY_HOPS`, stops the start |
 | `TLS_CERT_PATH`, `TLS_KEY_PATH`, `LOG_LEVEL` | | As in every service |
 | `PUSH_SECRETS_KEY` | empty | 64 hex chars; turns push delivery on and encrypts the per-queue signing secrets |
 | `PUSH_ALLOW_HTTP`, `PUSH_ALLOW_PRIVATE`, `PUSH_ALLOWED_HOSTS` | `false`, `false`, empty | Push targets: allow plain http; allow private/loopback addresses (startup fails unless `PUSH_ALLOWED_HOSTS` is set); restrict to these hosts (and subdomains). Link-local and metadata addresses are always refused |

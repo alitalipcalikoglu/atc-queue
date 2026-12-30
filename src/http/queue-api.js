@@ -51,11 +51,11 @@ export class QueueApi {
     const { config } = this;
     const app = Fastify({
       ...(config.tls ? { https: { cert: readFileSync(config.tls.certPath), key: readFileSync(config.tls.keyPath), minVersion: 'TLSv1.2' } } : {}),
-      ...requestOptions({ trustProxyHops: config.trustProxyHops, logger: this.logger, logLevel: config.logLevel }),
+      ...requestOptions({ trustedProxies: config.trustedProxies, logger: this.logger, logLevel: config.logLevel }),
       bodyLimit: config.bodyLimit,
       ajv: { customOptions: { removeAdditional: false, coerceTypes: false } },
     });
-    registerRequestContext(app, { trustProxyHops: config.trustProxyHops });
+    registerRequestContext(app, { trustedProxies: config.trustedProxies });
     app.decorateRequest('apiKey', /** @type {any} */ (null));
     app.setErrorHandler(createErrorHandler(QueueError));
     app.addHook('onSend', AuditClient.hook(this.audit));
@@ -154,9 +154,11 @@ export class QueueApi {
       return reply.code(201).send({ items: out.map((r) => ({ message: Views.message(r.message, now()), deduplicated: r.deduplicated })) });
     });
 
-    api.post('/queues/:name/pull', { ...write, schema: { params: Schemas.queueParams, body: bounded.pull } }, async (request) => {
+    api.post('/queues/:name/pull', { ...write, schema: { params: Schemas.queueParams, body: bounded.pull } }, async (request, reply) => {
+      // The response's 'close': the request's own fires as soon as its body is read, long before the client leaves.
       const controller = new AbortController();
-      request.raw.once('close', () => controller.abort());
+      reply.raw.once('close', () => controller.abort());
+      if (reply.raw.destroyed) controller.abort();
       const got = await s.pull(q(request), /** @type {any} */ (request.body ?? {}), controller.signal);
       this.counters.pulled += got.length;
       return { messages: got.map((m) => Views.message(m, now(), { token: true })) };
