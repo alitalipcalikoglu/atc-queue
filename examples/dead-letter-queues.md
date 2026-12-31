@@ -43,7 +43,7 @@ counts arrivals. `ops.queue.dead_letter` events include moved messages. The orig
 longer shows them: `GET /v1/queues/emails` reports `depth.dead: 0`.
 
 A dead-letter queue is a queue: pull from it, push it, pause it, give it a TTL or its own
-dead-letter queue (any chain, no cycle), browse it in the console.
+dead-letter queue (any chain, but never a ring: `400 INVALID_ARGUMENT` names it), browse it in the console.
 
 ## Redrive back
 
@@ -57,14 +57,15 @@ qadmin -X POST $QUEUE/v1/queues/emails-dlq/redrive -d '{ "ids": ["msg_a..."], "b
 Each message returns to its own origin queue (a dead-letter queue may collect from several), ready at
 once with `attempts: 0`, `lastError: null` and `meta: { "redrivenFrom": "emails-dlq" }`. Messages
 currently leased by a dead-letter consumer are not touched; messages whose origin queue was deleted,
-or lies outside the calling key's queue scope, stay and are counted in `skipped`
+or is full, or lies outside the calling key's queue scope, stay and are counted in `skipped`
 (`{ "redriven": 36, "skipped": 1 }`). Without `back`, redrive keeps its old meaning (in-table dead
 letters of this queue back to ready).
 
 ## Edge cases
 
 - Dead-letter queue full (`maxDepth` or `MAX_QUEUE_DEPTH`) or deleted meanwhile: the message stays
-  `dead` in the origin queue, as before 1.38.
+  `dead` in the origin queue, as before 1.38. An expired message too (`lastError: "expired"`); its
+  dedupe key is free again.
 - `DELETE /v1/queues/emails-dlq` is `409 QUEUE_NOT_EMPTY` with `details.users: ["emails"]` while queues
   point at it; `force=true` deletes it and detaches them.
 - A message in the dead-letter queue that dies again (its consumer nacks it to death) follows the

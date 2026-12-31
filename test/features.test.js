@@ -151,9 +151,9 @@ test('dead-letter queues: TTL expiry moves to the DLQ with reason expired; a ful
   const [a, b] = json(await app.inject({ method: 'POST', url: '/v1/queues/jobs/messages/batch', headers: W, payload: { messages: [{ body: 1 }, { body: 2 }] } })).items.map((/** @type {{ message: { id: string } }} */ i) => i.message);
   clock.advance(6_000);
   assert.equal(service.maintain().ttlExpired, 2);
-  assert.deepEqual([store.get('dlq', a.id)?.state, store.get('jobs', b.id)], ['ready', undefined], 'the first fills the DLQ (maxDepth 1); the second is removed');
+  assert.deepEqual([store.get('dlq', a.id)?.state, store.get('jobs', b.id)?.state], ['ready', 'dead'], 'the first fills the DLQ (maxDepth 1); the second is dead in place');
   assert.deepEqual(JSON.parse(/** @type {string} */ (store.get('dlq', a.id)?.meta)).origin.reason, 'expired');
-  assert.deepEqual(published.map((p) => [p.type, p.data.queue, p.data.count]), [['ops.queue.dead_letter', 'jobs', 1]]);
+  assert.deepEqual(published.map((p) => [p.type, p.data.queue, p.data.count]), [['ops.queue.dead_letter', 'jobs', 2]]);
   // A dying message with a full DLQ stays dead in jobs.
   const c = json(await app.inject({ method: 'POST', url: '/v1/queues/jobs/messages', headers: W, payload: { body: 3, ttlSec: 0 } })).message;
   const [pulled] = json(await app.inject({ method: 'POST', url: '/v1/queues/jobs/pull', headers: W, payload: { max: 1 } })).messages;
@@ -161,7 +161,7 @@ test('dead-letter queues: TTL expiry moves to the DLQ with reason expired; a ful
   await app.inject({ method: 'POST', url: `/v1/queues/jobs/messages/${c.id}/nack`, headers: W, payload: { leaseToken: pulled.leaseToken, error: 'boom' } });
   assert.equal(store.get('jobs', c.id)?.state, 'dead');
   service.maintain();
-  assert.deepEqual(published.at(-1)?.data, { queue: 'jobs', count: 1, dead: 1 });
+  assert.deepEqual(published.at(-1)?.data, { queue: 'jobs', count: 1, dead: 2 });
 });
 
 test('maxDepth: 429 QUEUE_FULL with depth details per queue and for MAX_QUEUE_DEPTH; 0 = unlimited', async (t) => {

@@ -48,6 +48,8 @@ export class QueueStore {
       expiredLeases: db.prepare(`SELECT ${M} FROM messages WHERE state = 'leased' AND lease_until < ? ORDER BY lease_until LIMIT ?`),
       expireRetry: db.prepare("UPDATE messages SET state = 'ready', available_at = ?, lease_token = NULL, lease_until = NULL, last_error = 'lease expired' WHERE seq = ? AND state = 'leased'"),
       expireBury: db.prepare("UPDATE messages SET state = 'dead', dead_at = ?, lease_token = NULL, lease_until = NULL, last_error = 'lease expired' WHERE seq = ? AND state = 'leased'"),
+      // Expired with a full dead-letter queue. The dedupe key is freed, as for every expired message.
+      ttlBury: db.prepare("UPDATE messages SET state = 'dead', dead_at = ?, dedupe_key = NULL, last_error = 'expired' WHERE seq = ? AND state = 'ready'"),
       // TTL sweep: ready (due or delayed) messages past their expiry. Leased ones are left to their consumer.
       expiredMessages: db.prepare(`SELECT ${M} FROM messages WHERE state = 'ready' AND expires_at IS NOT NULL AND expires_at <= ? ORDER BY expires_at LIMIT ?`),
       deleteSeq: db.prepare('DELETE FROM messages WHERE seq = ?'),
@@ -124,6 +126,9 @@ export class QueueStore {
     return m && m.state === 'ready' && m.expires_at !== null && m.expires_at <= now ? m : undefined;
   }
 
+  /** @param {string} queue @param {string} key */
+  holdsKey(queue, key) { return this.stmt.byDedupe.get(queue, key) !== undefined; }
+
   /** Read-only peek: is anything ready to lease? Takes no write lock, so idle long-polls stay cheap. @param {string} queue @param {number} now */
   hasDue(queue, now) { return this.stmt.hasDue.get(queue, now) !== undefined; }
 
@@ -158,6 +163,8 @@ export class QueueStore {
   /** A lease that ran out, back to ready at `at`. @param {number} seq @param {number} at */
   expireRetry(seq, at) { return Number(this.stmt.expireRetry.run(at, seq).changes) === 1; }
   /** A lease that ran out on the last attempt: dead in place. @param {number} seq @param {number} now */
+  ttlBury(seq, now) { return Number(this.stmt.ttlBury.run(now, seq).changes) === 1; }
+  /** @param {number} seq @param {number} now */
   expireBury(seq, now) { return Number(this.stmt.expireBury.run(now, seq).changes) === 1; }
   /** @param {number} seq */
   deleteSeq(seq) { return Number(this.stmt.deleteSeq.run(seq).changes) === 1; }

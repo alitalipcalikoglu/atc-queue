@@ -164,3 +164,55 @@ test('events: dead letters are announced once per queue and run, the backlog at 
   service.maintain();
   assert.deepEqual(out, [['ops.queue.dead_expired', { removed: 3, retentionDays: 1 }]]);
 });
+
+test('dead-letter queues: a ring of any length is refused, a chain is not', () => {
+  const { service } = testService();
+  for (const name of ['a', 'b', 'c', 'd']) service.putQueue(name, {}, 'x');
+  service.putQueue('a', { deadLetterQueue: 'b' }, 'x');
+  service.putQueue('b', { deadLetterQueue: 'c' }, 'x');
+  assert.throws(() => service.putQueue('c', { deadLetterQueue: 'a' }, 'x'), fails('INVALID_ARGUMENT'));
+  assert.throws(() => service.putQueue('b', { deadLetterQueue: 'a' }, 'x'), fails('INVALID_ARGUMENT'));
+  service.putQueue('c', { deadLetterQueue: 'd' }, 'x');
+  // A ring stored by an earlier version does not hang the check for a queue that leads into it.
+  service.store.upsertQueue({ ...service.queue('d'), dead_letter_queue: 'b' });
+  assert.equal(service.putQueue('a', { deadLetterQueue: 'b' }, 'x').queue.dead_letter_queue, 'b');
+});
+
+test('TTL: a message that expires while the dead-letter queue is full stays dead in place, its dedupe key free, and can be redriven', async () => {
+  const clock = manualClock();
+  const { service } = testService({}, clock.now);
+  service.putQueue('dlq', { maxDepth: 1 }, 'x');
+  service.putQueue('work', { deadLetterQueue: 'dlq' }, 'x');
+  service.enqueue('dlq', [{ body: 'there before' }], 'x');
+  const [{ message }] = service.enqueue('work', [{ body: 'w', ttlSec: 5, dedupeKey: 'k' }], 'x');
+  clock.advance(6_000);
+  const [next] = service.enqueue('work', [{ body: 'new', dedupeKey: 'k' }], 'x');
+  assert.equal(next.deduplicated, false, 'the expired holder of the key does not swallow the new message');
+  const kept = service.message('work', message.id);
+  assert.deepEqual([kept.state, kept.last_error, kept.dedupe_key], ['dead', 'expired', null]);
+  assert.deepEqual(service.redrive('work', [message.id]), { redriven: 1, skipped: 0 });
+  assert.equal(service.message('work', message.id).state, 'ready');
+});
+
+test('a full queue answers the repeat of a held dedupe key and counts only new messages of a batch', () => {
+  const { service } = testService();
+  service.putQueue('jobs', { maxDepth: 2 }, 'x');
+  const [first] = service.enqueue('jobs', [{ body: 1, dedupeKey: 'one' }, { body: 2, dedupeKey: 'two' }], 'x');
+  const [again] = service.enqueue('jobs', [{ body: 1, dedupeKey: 'one' }], 'x');
+  assert.deepEqual([again.deduplicated, again.message.id], [true, first.message.id]);
+  assert.throws(() => service.enqueue('jobs', [{ body: 1, dedupeKey: 'one' }, { body: 3 }], 'x'), fails('QUEUE_FULL'));
+  assert.equal(service.store.depth('jobs'), 2, 'a refused batch leaves nothing behind');
+});
+
+test('redrive back fills the origin queue up to its limit and skips the rest', () => {
+  const { service } = testService();
+  service.putQueue('dlq', {}, 'x');
+  service.putQueue('o', { deadLetterQueue: 'dlq', maxDepth: 2, defaultTtlSec: 1 }, 'x');
+  for (let round = 0; round < 2; round++) {
+    service.enqueue('o', [{ body: 1 }, { body: 2 }], 'x');
+    service.sweepExpired(service.now() + 2_000);
+  }
+  assert.equal(service.store.depth('dlq'), 4);
+  assert.deepEqual(service.redrive('dlq', null, { back: true }), { redriven: 2, skipped: 2 });
+  assert.deepEqual([service.store.depth('o'), service.store.depth('dlq')], [2, 2]);
+});

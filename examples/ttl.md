@@ -24,6 +24,7 @@ qcurl -X POST $QUEUE/v1/queues/notifications/messages -d '{ "body": "keep", "ttl
   `ttl_expired` counter and in `/metrics` as `queue_expired_total{queue}`.
 - When the queue has a [dead-letter queue](dead-letter-queues.md), the message is moved there instead,
   with `meta.origin.reason = "expired"`, so expired work can still be inspected or redriven.
+  While the dead-letter queue is full, it stays `dead` in its own queue.
 - A `leased` message is never taken from its consumer. If it is nacked (or its lease runs out) after
   the TTL passed, it goes back to `ready` and the next sweep removes it; an ack still deletes it.
 - A `dead` message in place follows `DEAD_RETENTION_DAYS`, not the TTL. A redrive drops the TTL

@@ -121,7 +121,12 @@ export class QueueService {
         if (row.dead_letter_queue === name) throw new QueueError('INVALID_ARGUMENT', 'deadLetterQueue must be another queue');
         const dlq = this.store.queue(row.dead_letter_queue);
         if (!dlq) throw new QueueError('INVALID_ARGUMENT', `deadLetterQueue "${row.dead_letter_queue}" does not exist; create it first`);
-        if (dlq.dead_letter_queue === name) throw new QueueError('INVALID_ARGUMENT', `"${dlq.name}" already dead-letters into "${name}"; two queues cannot be each other's dead-letter queue`);
+        // Around a ring a message that always fails would travel for good: every move resets its attempts.
+        const chain = [dlq.name];
+        for (let next = dlq.dead_letter_queue; next && !chain.includes(next); next = this.store.queue(next)?.dead_letter_queue ?? null) {
+          chain.push(next);
+          if (next === name) throw new QueueError('INVALID_ARGUMENT', `"${dlq.name}" already dead-letters into "${name}" (${chain.join(' > ')}); dead-letter queues cannot form a ring`);
+        }
       }
       this.store.upsertQueue(row);
       return { queue: this.queue(name), created: !cur };
@@ -210,8 +215,6 @@ export class QueueService {
     return this.#commit(() => {
       const q = this.queue(queue);
       const depth = this.store.depth(queue);
-      if (depth + items.length > this.limits.maxQueueDepth) throw new QueueError('QUEUE_FULL', `queue "${queue}" would exceed MAX_QUEUE_DEPTH (${this.limits.maxQueueDepth})`, { depth, limit: this.limits.maxQueueDepth });
-      if (q.max_depth > 0 && depth + items.length > q.max_depth) throw new QueueError('QUEUE_FULL', `queue "${queue}" would exceed its maxDepth (${q.max_depth})`, { depth, limit: Number(q.max_depth) });
       const now = this.now();
       this.#arrived(queue);
       return encoded.map((m) => {
@@ -221,6 +224,11 @@ export class QueueService {
         // The holder of the key may be past its TTL with the sweep still to come: answering it would drop the new message.
         const stale = m.dedupeKey ? this.store.expiredDuplicate(queue, m.dedupeKey, now) : undefined;
         if (stale) this.#expire(stale, now);
+        // A repeat of a held key adds nothing, so it is answered on a full queue too.
+        if (this.#room(q) < 1 && !(m.dedupeKey && this.store.holdsKey(queue, m.dedupeKey))) {
+          const own = Number(q.max_depth) > 0 && Number(q.max_depth) <= this.limits.maxQueueDepth;
+          throw new QueueError('QUEUE_FULL', `queue "${queue}" would exceed ${own ? `its maxDepth (${q.max_depth})` : `MAX_QUEUE_DEPTH (${this.limits.maxQueueDepth})`}`, { depth, limit: own ? Number(q.max_depth) : this.limits.maxQueueDepth });
+        }
         const { row, deduplicated } = this.store.insert({ queue, body: m.body, priority: m.priority ?? 0, dedupeKey: m.dedupeKey ?? null, availableAt: now + delaySec * 1000, expiresAt: ttlSec > 0 ? now + ttlSec * 1000 : null, by: actor }, now);
         return { message: row, deduplicated };
       });
@@ -385,6 +393,12 @@ export class QueueService {
     this.#moveToDlq(q, m, reason, now);
   }
 
+  /** How many more messages the queue may hold: its own `maxDepth` and the server's limit. @param {QueueRow} q */
+  #room(q) {
+    const max = Number(q.max_depth);
+    return Math.min(this.limits.maxQueueDepth, max > 0 ? max : Infinity) - this.store.depth(q.name);
+  }
+
   /**
    * Move a message into the queue's dead-letter queue; false when there is none or it is full.
    * @param {QueueRow} q @param {MessageRow} m @param {MessageOrigin['reason']} reason @param {number} now
@@ -392,19 +406,24 @@ export class QueueService {
   #moveToDlq(q, m, reason, now) {
     const target = q.dead_letter_queue ? this.store.queue(q.dead_letter_queue) : undefined;
     if (!target) return false;
-    const depth = this.store.depth(target.name);
-    if (depth + 1 > this.limits.maxQueueDepth || (target.max_depth > 0 && depth + 1 > target.max_depth)) return false;
+    if (this.#room(target) < 1) return false;
     this.store.moveToDlq(m, target.name, { queue: q.name, attempts: Number(m.attempts), lastError: m.last_error, reason, at: new Date(now).toISOString() }, now);
     this.afterCommit.push(() => { this.dlqMoved.set(q.name, (this.dlqMoved.get(q.name) ?? 0) + 1); });
     this.#arrived(target.name);
     return true;
   }
 
-  /** A ready message whose TTL passed: to the dead-letter queue (reason `expired`), else removed. @param {MessageRow} m @param {number} now */
+  /**
+   * A ready message whose TTL passed: to the dead-letter queue (reason `expired`), dead in place when
+   * that one is full, removed when the queue has none.
+   * @param {MessageRow} m @param {number} now
+   */
   #expire(m, now) {
     const q = this.store.queue(m.queue);
     this.store.bump(m.queue, 'ttl_expired', 1);
-    if (!q || !this.#moveToDlq(q, m, 'expired', now)) this.store.deleteSeq(m.seq);
+    if (q && this.#moveToDlq(q, m, 'expired', now)) return;
+    if (q?.dead_letter_queue) this.store.ttlBury(m.seq, now);
+    else this.store.deleteSeq(m.seq);
   }
 
   /** @param {string} queue @param {string} id */
@@ -434,7 +453,8 @@ export class QueueService {
    * dead-letter queue and its ready messages that remember an origin go back to that origin queue
    * instead. A message is skipped (counted in `skipped`) when its origin queue no longer exists or
    * lies outside `allowed`, the caller's queue scope (null = every queue): a scoped key cannot
-   * enqueue into a queue it may not touch through the back door of a redrive.
+   * enqueue into a queue it may not touch through the back door of a redrive. It is skipped as well
+   * when its origin queue is full, so a redrive never locks the producers out.
    * @param {string} queue @param {string[]|null} ids @param {{ back?: boolean, allowed?: string[]|null }} [o]
    * @returns {{ redriven: number, skipped: number }}
    */
@@ -457,8 +477,9 @@ export class QueueService {
       for (const m of this.store.originCandidates(queue)) {
         if (wanted && !wanted.has(m.id)) continue;
         const origin = /** @type {import('../types.js').MessageMeta} */ (JSON.parse(/** @type {string} */ (m.meta))).origin;
-        if (!origin || !this.store.queue(origin.queue) || (allowed !== null && !allowed.includes(origin.queue))) { skipped++; continue; }
-        if (this.store.moveBack(m, origin.queue, now)) { n++; this.store.bump(origin.queue, 'redriven', 1); woken.add(origin.queue); }
+        const home = origin && this.store.queue(origin.queue);
+        if (!home || (allowed !== null && !allowed.includes(home.name)) || this.#room(home) < 1) { skipped++; continue; }
+        if (this.store.moveBack(m, home.name, now)) { n++; this.store.bump(home.name, 'redriven', 1); woken.add(home.name); }
       }
       for (const name of woken) this.#arrived(name);
       return { redriven: n, skipped };

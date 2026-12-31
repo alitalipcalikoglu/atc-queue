@@ -37,7 +37,7 @@ Tests and type check: `npm test`, `npm run typecheck`.
 | GET | `/v1/queues` | read | Queues with depth |
 | PUT / GET / DELETE | `/v1/queues/:name` | admin / read / admin | Create or update settings; depth, oldest due, counters; delete (`force=true` with messages) |
 | POST | `/v1/queues/:name/purge` | admin | `{ state: ready\|dead\|all }` |
-| POST | `/v1/queues/:name/redrive` | admin | `{ ids }` or `{ all: true }` → `{ redriven, skipped }`; `back: true` sends dead-lettered messages back to their origin queues (skipped: origin gone or outside the key's scope) |
+| POST | `/v1/queues/:name/redrive` | admin | `{ ids }` or `{ all: true }` → `{ redriven, skipped }`; `back: true` sends dead-lettered messages back to their origin queues (skipped: origin gone, full or outside the key's scope) |
 | POST | `/v1/queues/:name/messages` | write | Enqueue one (`201`, or `200` deduplicated; `429 QUEUE_FULL` at `maxDepth`/`MAX_QUEUE_DEPTH`) |
 | POST | `/v1/queues/:name/messages/batch` | write | Enqueue up to `MAX_BATCH` in one transaction; more is `413 BATCH_TOO_LARGE` |
 | GET | `/v1/queues/:name/messages` | read | Browse by `state`, cursor paging |
